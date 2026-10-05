@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://portfolio.dev/events/customer-event.v1.schema.json",
+  "title": "CustomerEvent",
+  "description": "Emitted via transactional outbox. Kafka key: customer_id.",
+  "allOf": [{ "$ref": "envelope.v1.schema.json" }],
+  "type": "object",
+  "required": ["customer_id", "event_type"],
+  "properties": {
+    "event_type": { "enum": ["CUSTOMER_CREATED", "CUSTOMER_UPDATED", "SUBSCRIPTION_CHANGED", "QUOTA_EXCEEDED"] },
+    "customer_id": { "type": "string", "format": "uuid" },
+    "plan_type": { "enum": ["FREE_TIER", "PRO", "ENTERPRISE", null] },
+    "previous_plan_type": { "enum": ["FREE_TIER", "PRO", "ENTERPRISE", null] },
+    "feature_key": { "type": ["string", "null"] }
+  }
+}

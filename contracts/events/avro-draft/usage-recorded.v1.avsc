@@ -1,0 +1,16 @@
+{
+  "type": "record",
+  "name": "UsageRecorded",
+  "namespace": "com.portfolio.events.usage.v1",
+  "doc": "Canonical usage event. Key: customer_id. Idempotency key: event_id.",
+  "fields": [
+    {"name": "event_id", "type": {"type": "string", "logicalType": "uuid"}},
+    {"name": "occurred_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "producer", "type": "string"},
+    {"name": "customer_id", "type": {"type": "string", "logicalType": "uuid"}},
+    {"name": "feature_key", "type": "string"},
+    {"name": "amount", "type": "long"},
+    {"name": "source", "type": {"type": "enum", "name": "UsageSource", "symbols": ["HTTP", "CSV", "KAFKA", "LOG"]}},
+    {"name": "source_record_id", "type": ["null", "string"], "default": null}
+  ]
+}

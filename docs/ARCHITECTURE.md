@@ -1,0 +1,376 @@
+# Portfolio Architecture — "Subscription & Usage Data Platform"
+
+> One coherent ecosystem instead of four unrelated demos. Every repo is a
+> service in the same fictional SaaS company, so a recruiter can follow one
+> event from an HTTP call, through Kafka, into a Spark gold table.
+
+Status: **draft for review** (2026-10-05). No code yet.
+
+---
+
+## 1. The story (what a reviewer should understand in 30 seconds)
+
+A B2B SaaS company sells plans (`FREE_TIER`, `PRO`, `ENTERPRISE`) with usage
+quotas. The platform has to:
+
+1. Serve **low-latency, high-throughput APIs** for customers, subscriptions and
+   quota checks (Vert.x, non-blocking end to end).
+2. **Ingest messy usage and sales data** from several sources in real time,
+   normalize it, deduplicate it and route bad records to a DLQ (ZIO Streams + Kafka).
+3. **Apply usage asynchronously at volume** back onto quotas without hot-row
+   contention (Vert.x Kafka consumer, micro-batched).
+4. **Compute business analytics in batch** over hundreds of millions of rows
+   (Spark + Delta Lake): MRR, churn, usage vs. quota, revenue anomalies.
+5. **Bill customers** from subscription and usage events (ZIO 2, typed errors).
+
+Each repo stands on its own (own README, tests, CI, benchmark), and a
+`platform` repo wires them together with one `docker compose up`.
+
+---
+
+## 2. Repositories and bounded contexts
+
+| Repo | Bounded context | Owns (system of record) | Stack | CV signal |
+|---|---|---|---|---|
+| `platform` (umbrella) | — | Contracts (OpenAPI, JSON Schema), docker-compose, load generator, dashboards, this doc | Docker Compose, JSON Schema, Gatling | System thinking, contract-first design |
+| `customer-api-vertx` | Customers & Entitlements | `customers`, `subscriptions`, `entitlements` tables; `customer.events.v1` topic | Scala 3, **Vert.x 5**, vertx-pg-client, vertx-kafka-client | Core expertise: verticles, event loop, reactive PG, outbox, 5k rps |
+| `data-stream-normalizer` | Ingestion | `usage.recorded.v1`, `sales.transaction.v1`, `normalizer.dlq.v1` topics | Scala 3, ZIO 2, ZIO Streams, ZIO Kafka, FastParse | Streaming, backpressure, dedup, DLQ, exactly-once-ish semantics |
+| `sales-analytics-spark` | Analytics | Delta tables (bronze/silver/gold) on MinIO (S3) | Scala 2.13, Spark 3.5, Delta Lake | Distributed volumetric processing, skew handling, partitioning |
+| `billing-service-zio` *(see decision D1)* | Billing | `invoices`, `invoice_lines` tables; `billing.invoice.v1` topic | Scala 3, ZIO 2, ZIO HTTP or Tapir, Skunk/Doobie, ZLayer | Modern FP, typed domain errors, layered DI |
+
+> Spark is the one place where Scala 2.13 is the pragmatic choice (Spark 3.5
+> publishes 2.13 artifacts; Spark 4 Scala 3 support is still not first-class).
+> Saying that explicitly in the README is itself a good signal.
+
+### Ownership rules
+
+- A service **only writes its own tables**. Cross-context data moves through
+  Kafka events, never shared database access.
+- The Spark job is the one exception that *reads* Postgres (a nightly JDBC
+  snapshot of dimensions), read-only, from a replica-style read role.
+
+---
+
+## 3. Communication: Vert.x EventBus *and* Kafka (decision)
+
+**Decision: Kafka between services, Vert.x EventBus inside a service.**
+
+| Concern | Vert.x EventBus (local) | Kafka |
+|---|---|---|
+| Scope | Inside one JVM / one service | Between services |
+| Durability | None (fire-and-forget, lost on crash) | Replicated log, replayable |
+| Replay for Spark / new consumers | No | Yes (retention, compaction) |
+| Ordering | Per handler | Per partition (keyed by `customer_id`) |
+| Latency | µs | ms |
+
+Why not a **clustered** EventBus (Hazelcast/Infinispan) between services? It
+couples deployments to one cluster manager, offers no persistence, and nothing
+downstream (Spark, ZIO) can read it. Using both, each where it fits, is the
+stronger story to tell in an interview.
+
+**Broker choice:** Apache Kafka 3.x in **KRaft** mode (no ZooKeeper) +
+no schema registry for now. Events are **JSON** validated against **JSON Schema**
+files (draft 2020-12) kept in `platform/contracts/events/`; each producer and
+consumer validates against them in contract tests, and schema changes must be
+backward compatible (additive, optional fields only), checked in CI.
+Migrating to Avro + Schema Registry is tracked as future work (section 10).
+
+### 3.1 Topics
+
+| Topic | Key | Partitions (local) | Retention | Producer → consumers |
+|---|---|---|---|---|
+| `customer.events.v1` | `customer_id` | 6 | compacted + 30d | customer-api → billing, spark |
+| `usage.raw.v1` | source id | 12 | 3d | load generator / external → normalizer |
+| `usage.recorded.v1` | `customer_id` | 12 | 7d | normalizer → customer-api (quota applier), spark, billing |
+| `sales.transaction.v1` | `customer_id` | 6 | 30d | normalizer → spark, billing |
+| `normalizer.dlq.v1` | source id | 3 | 14d | normalizer → (ops, replay tool) |
+| `billing.invoice.v1` | `customer_id` | 6 | 30d | billing → spark |
+
+Envelope fields on every event: `event_id` (UUID, idempotency key),
+`event_type`, `occurred_at`, `producer`, `schema_version`, plus a W3C
+`traceparent` Kafka header for end-to-end tracing. Schemas live in
+[`events/`](../contracts/events/) (JSON Schema).
+
+---
+
+## 4. Data flow
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    C1[API clients]
+    GEN[Load generator]
+    SRC[CSV drops / webhooks / log files]
+  end
+
+  subgraph customer-api-vertx
+    HTTP[HttpServerVerticle xN] -- local EventBus --> SVC[CustomerServiceVerticle]
+    SVC --> PG1[(Postgres: customers)]
+    SVC -- same TX --> OUT[(outbox table)]
+    RELAY[OutboxRelayVerticle] --> OUT
+    QA[UsageApplierVerticle]
+  end
+
+  subgraph data-stream-normalizer
+    ING[Sources: Kafka raw / HTTP / files] --> PARSE[FastParse + validate]
+    PARSE --> DEDUP[Dedup window]
+    DEDUP --> SINK[Canonical producer]
+    PARSE -- invalid --> DLQ[DLQ producer]
+  end
+
+  subgraph Kafka
+    T1[[customer.events.v1]]
+    T2[[usage.raw.v1]]
+    T3[[usage.recorded.v1]]
+    T4[[sales.transaction.v1]]
+    T5[[normalizer.dlq.v1]]
+    T6[[billing.invoice.v1]]
+  end
+
+  subgraph billing-service-zio
+    BILL[Invoice engine] --> PG2[(Postgres: billing)]
+  end
+
+  subgraph sales-analytics-spark
+    BR[Bronze ingest<br/>Kafka → Delta, availableNow] --> SI[Silver: cleaned, joined]
+    SI --> GO[Gold: MRR, churn, usage vs quota, anomalies]
+  end
+
+  C1 --> HTTP
+  GEN --> T2
+  GEN --> HTTP
+  SRC --> ING
+  T2 --> ING
+  RELAY --> T1
+  SINK --> T3
+  SINK --> T4
+  DLQ --> T5
+  T3 --> QA
+  QA --> PG1
+  T1 --> BILL
+  T3 --> BILL
+  BILL --> T6
+  T1 --> BR
+  T3 --> BR
+  T4 --> BR
+  T6 --> BR
+  BR --> S3[(MinIO / Delta Lake)]
+```
+
+### 4.1 Two paths for quota consumption (the high-volume centrepiece)
+
+1. **Synchronous check** — `POST /customers/{id}/entitlements/consume`.
+   One atomic conditional `UPDATE … WHERE consumed + $amount <= allocated
+   RETURNING …`. Strongly consistent, used when the caller must know *now*.
+2. **Asynchronous metering** — usage arrives as events on `usage.recorded.v1`.
+   `UsageApplierVerticle` consumes in batches (e.g. 500 records or 200 ms),
+   **aggregates per `(customer_id, feature_key)` in memory**, then issues one
+   `UPDATE` per key in a single transaction and commits offsets *after* the DB
+   commit. Idempotency: processed `event_id`s go into a
+   `processed_events(event_id PK, processed_at)` table inside the same
+   transaction (`INSERT … ON CONFLICT DO NOTHING`), pruned daily.
+
+Why this matters: at 5k events/s for one big ENTERPRISE customer, path 1
+serialises on a single row lock; path 2 turns 5,000 row updates into ~25.
+The Gatling report comparing both is the headline benchmark of the repo.
+
+### 4.2 Transactional outbox (replaces fire-and-forget audit)
+
+The current spec's RG-05 publishes audit events on the local EventBus after the
+DB write: if the JVM dies in between, the event is lost. Instead:
+
+- Write the domain change **and** an `outbox` row in the same PG transaction.
+- `OutboxRelayVerticle` polls `SELECT … FOR UPDATE SKIP LOCKED LIMIT 500`,
+  produces to Kafka (idempotent producer, `acks=all`), marks rows sent.
+  Optionally wake it with `LISTEN/NOTIFY` (supported by vertx-pg-client) to cut
+  latency without busy polling.
+- `AuditLogVerticle` stays, but now as a local EventBus consumer for logs
+  only; the durable audit trail is Kafka.
+
+### 4.3 Normalizer pipeline (ZIO Streams)
+
+```
+sources (merge) → parse (FastParse, mapZIOPar) → validate (typed errors)
+  → dedup (keyed window) → route: valid ⇒ canonical topics, invalid ⇒ DLQ
+  → commit offsets in batches (ZIO Kafka Committer, aggregateAsync)
+```
+
+- **Backpressure:** bounded buffers end to end; `mapZIOPar(n)` with `n` from
+  config; HTTP ingest returns `503 + Retry-After` when the internal queue is full.
+- **Dedup:** two tiers. A per-partition in-memory **time-bucketed Bloom filter**
+  (rotate every 10 min, keep 2 buckets) for the hot path, backed by a Postgres
+  `seen_events` check only when the Bloom filter says "maybe". Deterministic
+  `event_id` = UUIDv5(source, source_record_id) makes re-ingested files
+  idempotent.
+- **DLQ:** original payload + error code + source offset + stack-free reason,
+  so a `replay` CLI can re-inject fixed records.
+- **Delivery semantics:** at-least-once to Kafka + idempotent consumers
+  downstream. Mention Kafka transactions as a considered-and-rejected option
+  (more complexity, consumers are idempotent anyway).
+
+### 4.4 Spark analytics (medallion)
+
+| Layer | Content | Partitioning | Notes |
+|---|---|---|---|
+| Bronze | Raw JSON events from Kafka, as-is | `ingest_date`, `topic` | Structured Streaming with `Trigger.AvailableNow` — a batch job that remembers offsets in its checkpoint |
+| Silver | Typed `Dataset[UsageEvent]`, `Dataset[SalesTx]`, deduped, joined with customer/plan dims (JDBC snapshot) | `event_date` | `MERGE INTO` on `event_id` for idempotent reloads |
+| Gold | `mrr_monthly`, `churn_monthly`, `usage_vs_quota_daily`, `revenue_anomalies` | `month` | Anomaly = robust z-score (median/MAD) per customer segment |
+
+Big-data techniques to *show* (each with a before/after Spark UI screenshot in
+the README): **salting** of the ENTERPRISE-heavy join key (the generator makes
+1% of customers produce 60% of usage on purpose), AQE skew-join comparison,
+broadcast of plan dims, `OPTIMIZE … ZORDER BY (customer_id)`, partition pruning.
+Target dataset: **≥100M usage rows** generated locally (~5–8 GB Parquet).
+
+### 4.5 Billing (ZIO)
+
+Consumes `customer.events.v1` (plan changes) and `usage.recorded.v1`
+(overage), keeps a per-customer billing period, closes it on schedule, emits
+`billing.invoice.v1`. Domain errors as a sealed ADT
+(`PlanNotFound | PeriodAlreadyClosed | …`) in the `E` channel; services wired by
+`ZLayer`; `ZIO.foreachPar` for period closing across customers.
+
+---
+
+## 5. API design principles (all HTTP services)
+
+- **Contract-first:** the OpenAPI file in [`openapi/`](../contracts/openapi/) is the source
+  of truth; CI lints it (Redocly) and the Vert.x service validates requests
+  against it with `vertx-openapi` / `RouterBuilder`. The ZIO service uses Tapir
+  and CI diffs its generated spec against the committed one.
+- **Versioning:** URI major version (`/api/v1`), additive changes only within v1.
+- **Errors:** RFC 9457 `application/problem+json` with a stable `code`
+  (`QUOTA_EXCEEDED`, `EMAIL_ALREADY_EXISTS`, …) and `trace_id`.
+- **Idempotency:** `Idempotency-Key` header on every non-idempotent `POST`
+  (customers, subscriptions, consume). Stored 24h with the response; a replay
+  with a different body returns `422`.
+- **Concurrency control:** `ETag` / `If-Match` on `PATCH` customer.
+- **Pagination:** cursor-based (`?limit=&cursor=`), opaque base64 cursor, `next_cursor` in body.
+- **Naming:** `snake_case` JSON, plural resource nouns, sub-resources for
+  ownership (`/customers/{id}/subscriptions`).
+- **Created resources:** `201` + `Location` header.
+- **Ops endpoints:** `/health/live`, `/health/ready` (checks PG + Kafka), `/metrics` (Prometheus).
+
+---
+
+## 6. Review of the existing `customer-api-vertx` specs
+
+The specs in `customer-api-vertx/` are a good base. Things the architecture
+changes or fixes:
+
+| # | Spec today | Problem | Proposal |
+|---|---|---|---|
+| 1 | `UNIQUE (customer_id, status)` on `subscriptions` | Blocks a customer from ever having two `CANCELED` rows, so the 2nd plan change fails | Partial unique index `CREATE UNIQUE INDEX … ON subscriptions(customer_id) WHERE status = 'ACTIVE'` |
+| 2 | Says sbt 1.9+, then ships a Maven `pom.xml` | Contradiction | **sbt** for all repos (Scala norm, multi-module, sbt-gatling, sbt-native-packager) |
+| 3 | Vert.x 4.5.1 | Vert.x 5 is the current major (Future-only API, no callbacks) | Vert.x 5.x; the Future-only API also simplifies the Scala adapter |
+| 4 | `CustomerServiceVerticle` as worker | Its I/O is non-blocking; a worker wastes threads and hides event-loop discipline | Standard verticle; only genuinely blocking code (Flyway at boot) via `executeBlocking` |
+| 5 | `consumeQuota` returns `None` for both "not found" and "exceeded" | Can't return 404 vs 429 correctly | CTE returning a discriminator, or a second lookup on the miss path only |
+| 6 | `case AsyncResult.succeeded(res)` | Does not compile (no such extractor) | Convert to `scala.concurrent.Future` once, or use `onSuccess/onFailure` |
+| 7 | RG-05 via local EventBus publish | Lost on crash (see §4.2) | Transactional outbox → Kafka |
+| 8 | `subscribe` returns `200` with `subscription_id` | Inconsistent with other resources | `201` + `Location`, field `id` |
+| 9 | `idx_customers_email`, `idx_entitlements_lookup` | Duplicate the indexes the UNIQUE constraints already create | Drop them |
+| 10 | Jackson for Scala 3 enums | jackson-module-scala needs extra work for Scala 3 enums | Either `jackson-module-scala3-enum` or switch to **jsoniter-scala** (faster, compile-time codecs, nice benchmark story) |
+| 11 | No idempotency on `/consume` | Client retries double-count usage | `Idempotency-Key` (see §5) |
+| 12 | Event bus `request` with `JsonObject` | JSON round-trip inside one JVM | Register a local `MessageCodec` for case classes; measure the difference |
+
+---
+
+## 7. Cross-cutting
+
+- **Observability:** Micrometer → Prometheus → Grafana (one dashboard per
+  service + one "platform" dashboard: rps, p99, consumer lag, DLQ rate,
+  outbox backlog). OpenTelemetry traces with `traceparent` propagated over
+  HTTP and Kafka headers, viewed in Jaeger.
+- **Config:** Typesafe/HOCON (Vert.x: `vertx-config`, ZIO: `zio-config`),
+  overridable by env vars, 12-factor.
+- **Testing pyramid:** unit (pure domain), integration with Testcontainers
+  (Postgres, Kafka), contract tests against the OpenAPI file and JSON Schemas,
+  Spark transformation tests on small DataFrames, Gatling load tests in a
+  separate sbt config, not in CI.
+- **CI (OneDev build spec per repo):** `scalafmtCheck`, compile with
+  `-Werror`, tests, OpenAPI lint, Docker image build. Badges in each README.
+- **Local runtime:** `platform/docker-compose.yml` with Postgres 16, Kafka
+  (KRaft), MinIO, Prometheus, Grafana, Jaeger; each service's
+  image added behind compose profiles (`--profile apis`, `--profile streaming`).
+
+### Performance targets (to measure and publish, not claim)
+
+| Service | Target |
+|---|---|
+| customer-api `/consume` (sync) | 5,000 rps, p99 < 20 ms on a laptop, 0 event-loop blocked warnings |
+| customer-api usage applier | ≥ 20,000 events/s applied, consumer lag recovers < 30 s after a 1M-event burst |
+| normalizer | ≥ 20,000 records/s, DLQ rate visible, bounded heap under a 5× burst |
+| spark | 100M rows bronze→gold in a documented time, with and without salting |
+
+---
+
+## 8. Build order
+
+Each step ends with something demo-able and pushable, so the portfolio
+looks good even if later steps slip.
+
+| Step | Deliverable | Done when |
+|---|---|---|
+| 0 | `platform` repo: compose stack, `portfolio-contracts` artifact (JSON Schemas, OpenAPI), CI template, this doc | `docker compose up` gives a healthy Kafka + PG; schemas validated in CI |
+| 1 | `customer-api-vertx` v1: customers, subscriptions, entitlements, sync consume, problem+json, idempotency | Testcontainers suite green; OpenAPI validation on; README with curl examples |
+| 2 | `customer-api-vertx` outbox → `customer.events.v1` + Gatling sync benchmark | Events visible in Kafka; Gatling report committed |
+| 3 | `data-stream-normalizer`: Kafka raw + file sources, FastParse, DLQ, dedup | Fed by load generator; DLQ + dedup proven by tests |
+| 4 | `customer-api-vertx` `UsageApplierVerticle` + sync vs async benchmark | Headline benchmark table in README |
+| 5 | `sales-analytics-spark`: bronze/silver/gold + salting comparison | 100M-row run documented with Spark UI screenshots |
+| 6 | `billing-service-zio` | Invoices emitted from real event flow |
+| 7 | Polish: Grafana dashboards, tracing across all hops, architecture diagram in each README, a clear portfolio presentation (public mirror later, if wanted) | One trace spans HTTP → Kafka → applier |
+
+---
+
+## 9. Open decisions
+
+- **D1 — Role of the ZIO service.** Proposed: turn `customer-api-zio` into
+  `billing-service-zio` (a distinct bounded context). **Confirmed by Cam (2026-10-05).**
+- **D2 — Repo layout.** **Decided:** every project is its own monorepo
+  (sbt multi-module inside: e.g. `domain`, `app`, `benchmarks`). `platform` is a
+  separate repo that links all the others as **git submodules** (pinned commits)
+  and owns compose, contracts, load generator and dashboards.
+- **D3 — Event format.** **Decided:** JSON Schema for now, Avro deferred (section 10).
+
+## 10. Future improvements
+
+- **Avro + Schema Registry** for events: compatibility enforced by the broker
+  side registry, compact binary payloads, better Spark/Kafka tooling. The
+  JSON Schemas in `events/` are the migration source; `event_id`/envelope
+  fields are already Avro-friendly. Draft Avro versions of both events were
+  prototyped and are kept in `events/avro-draft/`.
+
+## 11. Repo layout
+
+```
+platform/                      (git submodules below)
+├── contracts/                 openapi/, events/ (JSON Schema)
+├── docker-compose.yml
+├── load-generator/
+├── customer-api-vertx/   -> submodule
+├── data-stream-normalizer/ -> submodule
+├── sales-analytics-spark/  -> submodule
+└── billing-service-zio/    -> submodule
+```
+
+### Shared contracts as a platform deliverable (decided)
+
+`platform` **publishes** the contracts as a versioned artifact, and each
+project **consumes** that artifact; no project owns or copies contract files.
+
+- **Artifact:** `portfolio-contracts`, semver-versioned, built and released
+  from `platform/contracts/` (OpenAPI files + JSON Schemas, plus generated
+  Scala case classes / codecs for the events).
+- **Consumption:** each project declares a normal dependency on a pinned
+  version (e.g. sbt `"com.portfolio" %% "portfolio-contracts" % "1.2.0"`), so
+  every repo still builds standalone and upgrades are explicit commits.
+- **Compatibility:** CI in `platform` blocks breaking changes within a major
+  version (OpenAPI diff + JSON Schema backward-compatibility check).
+- **Publishing target:** the private OneDev instance (decided by Cam, 2026-10-05).
+  Nothing is published to GitHub for now. OneDev hosts the git repos and
+  submodule links; for the artifact, check at step 0 whether OneDev's package
+  registry covers Maven/sbt, otherwise use `publishLocal` or a small private
+  Maven repository next to OneDev.
+- **CI:** GitHub Actions no longer applies; pipelines are defined as OneDev
+  build specs (`.onedev-buildspec.yml`) running the same checks (scalafmt,
+  tests, contract diffs).

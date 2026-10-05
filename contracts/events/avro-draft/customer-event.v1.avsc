@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "CustomerEvent",
+  "namespace": "com.portfolio.events.customer.v1",
+  "doc": "Emitted via transactional outbox. Key: customer_id.",
+  "fields": [
+    {"name": "event_id", "type": {"type": "string", "logicalType": "uuid"}},
+    {"name": "occurred_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "producer", "type": "string"},
+    {"name": "customer_id", "type": {"type": "string", "logicalType": "uuid"}},
+    {"name": "event_type", "type": {"type": "enum", "name": "CustomerEventType",
+      "symbols": ["CUSTOMER_CREATED", "CUSTOMER_UPDATED", "SUBSCRIPTION_CHANGED", "QUOTA_EXCEEDED"]}},
+    {"name": "plan_type", "type": ["null", "string"], "default": null},
+    {"name": "previous_plan_type", "type": ["null", "string"], "default": null},
+    {"name": "feature_key", "type": ["null", "string"], "default": null}
+  ]
+}
