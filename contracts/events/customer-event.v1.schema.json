@@ -2,15 +2,157 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://portfolio.dev/events/customer-event.v1.schema.json",
   "title": "CustomerEvent",
-  "description": "Emitted via transactional outbox. Kafka key: customer_id.",
-  "allOf": [{ "$ref": "envelope.v1.schema.json" }],
+  "description": "Audit event of customer-api-vertx, written to its transactional outbox in the transaction of the change and relayed to Kafka (at-least-once: deduplicate on event_id). Topic customer.events.v1, key customer_id (plain string), value this JSON as a string, no Kafka headers. Absent fields are omitted, never null. JSON key order is not significant.",
+  "allOf": [
+    {
+      "$ref": "envelope.v1.schema.json"
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "CUSTOMER_UPDATED"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "required": [
+          "old_status",
+          "new_status"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "SUBSCRIPTION_CHANGED"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "required": [
+          "plan_type"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "QUOTA_EXCEEDED"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "required": [
+          "feature_key"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "QUOTA_CONSUMED"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "required": [
+          "feature_key",
+          "amount",
+          "consumed_quota",
+          "allocated_quota"
+        ]
+      }
+    }
+  ],
   "type": "object",
-  "required": ["customer_id", "event_type"],
+  "required": [
+    "customer_id",
+    "event_type"
+  ],
   "properties": {
-    "event_type": { "enum": ["CUSTOMER_CREATED", "CUSTOMER_UPDATED", "SUBSCRIPTION_CHANGED", "QUOTA_EXCEEDED"] },
-    "customer_id": { "type": "string", "format": "uuid" },
-    "plan_type": { "enum": ["FREE_TIER", "PRO", "ENTERPRISE", null] },
-    "previous_plan_type": { "enum": ["FREE_TIER", "PRO", "ENTERPRISE", null] },
-    "feature_key": { "type": ["string", "null"] }
+    "event_type": {
+      "enum": [
+        "CUSTOMER_CREATED",
+        "CUSTOMER_UPDATED",
+        "SUBSCRIPTION_CHANGED",
+        "QUOTA_EXCEEDED",
+        "QUOTA_CONSUMED"
+      ]
+    },
+    "customer_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "plan_type": {
+      "enum": [
+        "FREE_TIER",
+        "PRO",
+        "ENTERPRISE"
+      ],
+      "description": "SUBSCRIPTION_CHANGED: the new plan"
+    },
+    "previous_plan_type": {
+      "enum": [
+        "FREE_TIER",
+        "PRO",
+        "ENTERPRISE"
+      ],
+      "description": "SUBSCRIPTION_CHANGED: absent on a first subscription"
+    },
+    "feature_key": {
+      "type": "string",
+      "description": "QUOTA_EXCEEDED, QUOTA_CONSUMED: the feature concerned"
+    },
+    "amount": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "QUOTA_CONSUMED: the amount consumed by the request"
+    },
+    "consumed_quota": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "QUOTA_CONSUMED: total consumed in the period after the request"
+    },
+    "allocated_quota": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "QUOTA_CONSUMED: the allocation of the period"
+    },
+    "company_name": {
+      "type": "string",
+      "description": "CUSTOMER_UPDATED: the stored company name after the update; absent when the customer has none"
+    },
+    "old_status": {
+      "enum": [
+        "ACTIVE",
+        "SUSPENDED",
+        "DELETED"
+      ],
+      "description": "CUSTOMER_UPDATED: status before the request"
+    },
+    "new_status": {
+      "enum": [
+        "ACTIVE",
+        "SUSPENDED",
+        "DELETED"
+      ],
+      "description": "CUSTOMER_UPDATED: status after the request (equal to old_status when unchanged)"
+    }
   }
 }

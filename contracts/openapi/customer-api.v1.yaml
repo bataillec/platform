@@ -4,19 +4,31 @@ info:
   version: 1.0.0
   description: Contract-first source of truth for customer-api-vertx.
 servers:
-  - url: http://localhost:8080
+  - url: "http://localhost:8080"
 tags:
   - name: customers
   - name: subscriptions
   - name: entitlements
+  - name: plans
   - name: ops
 paths:
-  /api/v1/customers:
+  /plans:
+    get:
+      tags: [ plans ]
+      operationId: listPlans
+      description: Quotas granted by each plan, as configured in the database.
+      responses:
+        '200':
+          description: Configured plans
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Plan' }
+  /customers:
     post:
-      tags: [customers]
+      tags: [ customers ]
       operationId: createCustomer
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -32,10 +44,10 @@ paths:
               schema: { $ref: '#/components/schemas/Customer' }
         '400': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
-        '422': { $ref: '#/components/responses/Problem' }
     get:
-      tags: [customers]
+      tags: [ customers ]
       operationId: listCustomers
+      description: By default, return all the customer **except** the customers with a `status = 'DELETED'`.
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
         - { name: cursor, in: query, schema: { type: string } }
@@ -47,30 +59,32 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [ items ]
                 properties:
                   items: { type: array, items: { $ref: '#/components/schemas/Customer' } }
                   next_cursor: { type: string, nullable: true }
-  /api/v1/customers/{id}:
+        '400': { $ref: '#/components/responses/Problem' }
+  /customers/{id}:
     parameters:
       - $ref: '#/components/parameters/CustomerId'
     get:
-      tags: [customers]
+      tags: [ customers ]
       operationId: getCustomer
       responses:
         '200':
           description: OK
-          headers:
-            ETag: { schema: { type: string } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Customer' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
     patch:
-      tags: [customers]
+      tags: [ customers ]
       operationId: updateCustomer
-      parameters:
-        - { name: If-Match, in: header, required: true, schema: { type: string } }
+      description: >-
+        Any status change is allowed. Moving to DELETED cancels the ACTIVE subscription and keeps the entitlements and
+        their usage, so a reactivated customer must subscribe again. Changing company_name while the customer stays
+        DELETED fails with 409 CUSTOMER_NOT_ACTIVE.
       requestBody:
         required: true
         content:
@@ -82,24 +96,27 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Customer' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
-        '412': { $ref: '#/components/responses/Problem' }
-  /api/v1/customers/{id}/subscriptions:
+        '409': { $ref: '#/components/responses/Problem' }
+  /customers/{id}/subscriptions:
     parameters:
       - $ref: '#/components/parameters/CustomerId'
     post:
-      tags: [subscriptions]
+      tags: [ subscriptions ]
       operationId: subscribe
-      description: Cancels the current ACTIVE subscription (RG-02) and resets entitlements (RG-03).
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+      description: >-
+        Cancels the current ACTIVE subscription (RG-02) and aligns entitlements with the new plan (RG-03). Allocations
+        change but the usage and reset date are kept, even when the usage exceeds a lower allocation. Entitlements that
+        are not part of the new plan are removed. Subscribing to the plan that is already active fails with 409
+        PLAN_ALREADY_ACTIVE.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [plan_type]
+              required: [ plan_type ]
               properties:
                 plan_type: { $ref: '#/components/schemas/PlanType' }
       responses:
@@ -110,10 +127,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubscriptionWithEntitlements' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
     get:
-      tags: [subscriptions]
+      tags: [ subscriptions ]
       operationId: listSubscriptions
       responses:
         '200':
@@ -123,12 +141,13 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Subscription' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
-  /api/v1/customers/{id}/entitlements:
+  /customers/{id}/entitlements:
     parameters:
       - $ref: '#/components/parameters/CustomerId'
     get:
-      tags: [entitlements]
+      tags: [ entitlements ]
       operationId: listEntitlements
       responses:
         '200':
@@ -138,25 +157,28 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Entitlement' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
-  /api/v1/customers/{id}/entitlements/consume:
+  /customers/{id}/entitlements/consume:
     parameters:
       - $ref: '#/components/parameters/CustomerId'
     post:
-      tags: [entitlements]
+      tags: [ entitlements ]
       operationId: consumeEntitlement
-      description: Atomic, synchronous quota consumption (RG-04). For bulk metering use the usage.recorded.v1 topic.
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+      description: >-
+        Atomic, synchronous quota consumption (RG-04). Once reset_date has passed, consumed_quota restarts from zero and
+        reset_date moves to the next period. Entitlements without a reset_date never reset, so their 429 has no
+        Retry-After header. Requires an ACTIVE subscription, otherwise fails with 409 NO_ACTIVE_SUBSCRIPTION. For bulk
+        metering use the usage.recorded.v1 topic.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [feature_key, amount]
+              required: [ feature_key, amount ]
               properties:
-                feature_key: { type: string, example: API_CALLS_MONTHLY }
+                feature_key: { type: string, pattern: "^[^\\x00]*$", example: API_CALLS_MONTHLY }
                 amount: { type: integer, format: int64, minimum: 1 }
       responses:
         '200':
@@ -164,7 +186,9 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ConsumeResult' }
+        '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
         '429':
           description: QUOTA_EXCEEDED
           headers:
@@ -174,15 +198,15 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
   /health/live:
     get:
-      tags: [ops]
+      tags: [ ops ]
       operationId: live
       responses: { '200': { description: Alive } }
   /health/ready:
     get:
-      tags: [ops]
+      tags: [ ops ]
       operationId: ready
       responses:
-        '200': { description: Postgres and Kafka reachable }
+        '200': { description: Postgres and the audit verticle reachable }
         '503': { description: Not ready }
 components:
   parameters:
@@ -191,11 +215,6 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    IdempotencyKey:
-      name: Idempotency-Key
-      in: header
-      required: false
-      schema: { type: string, maxLength: 100 }
   responses:
     Problem:
       description: Error (RFC 9457)
@@ -203,23 +222,24 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
-    CustomerStatus: { type: string, enum: [ACTIVE, SUSPENDED, DELETED] }
-    PlanType: { type: string, enum: [FREE_TIER, PRO, ENTERPRISE] }
-    SubscriptionStatus: { type: string, enum: [ACTIVE, CANCELED, EXPIRED] }
+    CustomerStatus: { type: string, enum: [ ACTIVE, SUSPENDED, DELETED ] }
+    PlanType: { type: string, enum: [ FREE_TIER, PRO, ENTERPRISE ] }
+    SubscriptionStatus: { type: string, enum: [ ACTIVE, CANCELED, EXPIRED ] }
     CreateCustomer:
       type: object
-      required: [email]
+      required: [ email ]
       properties:
-        email: { type: string, format: email, maxLength: 255 }
-        company_name: { type: string, maxLength: 255 }
+        email: { type: string, format: email, maxLength: 255, description: Unique regardless of case }
+        company_name: { type: string, maxLength: 255, pattern: "^[^\\x00]*$" }
     UpdateCustomer:
       type: object
+      minProperties: 1
       properties:
-        company_name: { type: string, maxLength: 255 }
+        company_name: { type: string, maxLength: 255, pattern: "^[^\\x00]*$" }
         status: { $ref: '#/components/schemas/CustomerStatus' }
     Customer:
       type: object
-      required: [id, email, status, created_at, updated_at]
+      required: [ id, email, status, created_at, updated_at ]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
@@ -229,7 +249,7 @@ components:
         updated_at: { type: string, format: date-time }
     Subscription:
       type: object
-      required: [id, customer_id, plan_type, status, start_date]
+      required: [ id, customer_id, plan_type, status, start_date ]
       properties:
         id: { type: string, format: uuid }
         customer_id: { type: string, format: uuid }
@@ -237,26 +257,46 @@ components:
         status: { $ref: '#/components/schemas/SubscriptionStatus' }
         start_date: { type: string, format: date-time }
         end_date: { type: string, format: date-time, nullable: true }
+    Plan:
+      type: object
+      required: [ plan_type, quotas ]
+      properties:
+        plan_type: { $ref: '#/components/schemas/PlanType' }
+        quotas:
+          type: object
+          description: Quota per feature key
+          additionalProperties: { $ref: '#/components/schemas/PlanQuota' }
+    PlanQuota:
+      type: object
+      required: [ quota, resets_monthly ]
+      properties:
+        quota: { type: integer, format: int64 }
+        resets_monthly:
+          type: boolean
+          description: Whether the usage restarts from zero each month. False for features such as STORAGE_GB.
     SubscriptionWithEntitlements:
       allOf:
         - $ref: '#/components/schemas/Subscription'
         - type: object
-          required: [entitlements]
+          required: [ entitlements ]
           properties:
             entitlements:
               type: array
               items: { $ref: '#/components/schemas/Entitlement' }
     Entitlement:
       type: object
-      required: [feature_key, allocated_quota, consumed_quota, reset_date]
+      required: [ feature_key, allocated_quota, consumed_quota ]
       properties:
         feature_key: { type: string }
         allocated_quota: { type: integer, format: int64 }
         consumed_quota: { type: integer, format: int64 }
-        reset_date: { type: string, format: date-time }
+        reset_date:
+          type: string
+          format: date-time
+          description: When the usage restarts from zero. Absent when it never resets.
     ConsumeResult:
       type: object
-      required: [feature_key, allocated_quota, consumed_quota, remaining_quota]
+      required: [ feature_key, allocated_quota, consumed_quota, remaining_quota ]
       properties:
         feature_key: { type: string }
         allocated_quota: { type: integer, format: int64 }
@@ -264,9 +304,8 @@ components:
         remaining_quota: { type: integer, format: int64 }
     Problem:
       type: object
-      required: [type, title, status, code]
+      required: [ title, status, code ]
       properties:
-        type: { type: string, example: 'https://portfolio.dev/problems/quota-exceeded' }
         title: { type: string }
         status: { type: integer }
         code: { type: string, example: QUOTA_EXCEEDED }

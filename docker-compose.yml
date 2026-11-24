@@ -1,0 +1,134 @@
+# Platform stack: shared infrastructure, plus the services behind compose profiles.
+#
+#   docker compose up -d                     # Postgres, Kafka, Kafka UI, topics
+#   docker compose --profile apis up -d --build   # + customer-api-vertx (1 http, 2 customer, 1 audit)
+#
+# Needs the submodules: git submodule update --init
+# Credentials are for local use only.
+
+x-verticle: &verticle
+  build: ./customer-api-vertx
+  restart: unless-stopped
+  profiles: [apis]
+
+x-customer-env: &customer-env
+  PG_HOST: postgres
+  PG_DATABASE: customers
+  PG_USER: customers
+  PG_PASSWORD: customers
+
+services:
+  postgres:
+    image: docker.io/postgres:18.7
+    environment:
+      POSTGRES_DB: customers
+      POSTGRES_USER: customers
+      POSTGRES_PASSWORD: customers
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U customers -d customers"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Two listeners: kafka:9092 for the containers, localhost:29092 for tools on the host
+  kafka:
+    image: docker.io/apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,HOST://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://localhost:${KAFKA_HOST_PORT:-29092}
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Topics are created by kafka-init with the settings of the architecture doc
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "${KAFKA_HOST_PORT:-29092}:29092"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  # Creates the topics owned by the services that exist, then exits. Idempotent.
+  # Add a topic here when its producer lands (see docs/ARCHITECTURE.md, section 3.1).
+  kafka-init:
+    image: docker.io/apache/kafka:4.4.0
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic customer.events.v1 --partitions 6 --replication-factor 1 \
+          --config retention.ms=2592000000
+
+  # Browse the topics at http://localhost:8090
+  kafka-ui:
+    image: docker.io/kafbat/kafka-ui:v1.5.0
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "${KAFKA_UI_PORT:-8090}:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # customer-api-vertx. The service names are the Hazelcast members of its docker/cluster.xml: do not rename them.
+  customer-1:
+    <<: *verticle
+    command: ["me.bataillec.portfolio.customer.CustomerVerticle"]
+    environment: *customer-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  customer-2:
+    <<: *verticle
+    command: ["me.bataillec.portfolio.customer.CustomerVerticle"]
+    environment: *customer-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Relays the outbox table of Postgres to Kafka. Needs both
+  audit:
+    <<: *verticle
+    command: ["me.bataillec.portfolio.customer.AuditVerticle"]
+    environment:
+      <<: *customer-env
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  http:
+    <<: *verticle
+    command: ["me.bataillec.portfolio.customer.HttpServerVerticle"]
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    depends_on:
+      - customer-1
+      - customer-2
+      - audit
+
+# Hazelcast (5701) is deliberately not published: the cluster has no authentication
+volumes:
+  pgdata:
+  kafkadata:

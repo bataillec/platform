@@ -4,7 +4,9 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **draft for review** (2026-10-05). No code yet.
+Status: **in progress** (updated 2026-11-24). Build step 1 (`customer-api-vertx` v1) is done and
+linked as a submodule; steps 2 to 7 are not started. Section 12 lists where the built service differs from
+this plan.
 
 ---
 
@@ -33,7 +35,7 @@ Each repo stands on its own (own README, tests, CI, benchmark), and a
 | Repo | Bounded context | Owns (system of record) | Stack | CV signal |
 |---|---|---|---|---|
 | `platform` (umbrella) | — | Contracts (OpenAPI, JSON Schema), docker-compose, load generator, dashboards, this doc | Docker Compose, JSON Schema, Gatling | System thinking, contract-first design |
-| `customer-api-vertx` | Customers & Entitlements | `customers`, `subscriptions`, `entitlements` tables; `customer.events.v1` topic | Scala 3, **Vert.x 5**, vertx-pg-client, vertx-kafka-client | Core expertise: verticles, event loop, reactive PG, outbox, 5k rps |
+| `customer-api-vertx` **(v1 done)** | Customers & Entitlements | `customers`, `subscriptions`, `entitlements`, `plan_quotas` tables; `customer.events.v1` topic | Scala 3, **Vert.x 5.2**, Maven, vertx-pg-client, vertx-kafka-client, Hazelcast cluster event bus | Core expertise: verticles, event loop, reactive PG, clustered event bus, transactional outbox, Testcontainers + Cucumber e2e (5k rps benchmark still to do) |
 | `data-stream-normalizer` | Ingestion | `usage.recorded.v1`, `sales.transaction.v1`, `normalizer.dlq.v1` topics | Scala 3, ZIO 2, ZIO Streams, ZIO Kafka, FastParse | Streaming, backpressure, dedup, DLQ, exactly-once-ish semantics |
 | `sales-analytics-spark` | Analytics | Delta tables (bronze/silver/gold) on MinIO (S3) | Scala 2.13, Spark 3.5, Delta Lake | Distributed volumetric processing, skew handling, partitioning |
 | `billing-service-zio` *(see decision D1)* | Billing | `invoices`, `invoice_lines` tables; `billing.invoice.v1` topic | Scala 3, ZIO 2, ZIO HTTP or Tapir, Skunk/Doobie, ZLayer | Modern FP, typed domain errors, layered DI |
@@ -79,12 +81,16 @@ Migrating to Avro + Schema Registry is tracked as future work (section 10).
 
 | Topic | Key | Partitions (local) | Retention | Producer → consumers |
 |---|---|---|---|---|
-| `customer.events.v1` | `customer_id` | 6 | compacted + 30d | customer-api → billing, spark |
+| `customer.events.v1` | `customer_id` | 6 | 30d, `delete` policy (**not** compacted, see below) | customer-api → billing, spark |
 | `usage.raw.v1` | source id | 12 | 3d | load generator / external → normalizer |
 | `usage.recorded.v1` | `customer_id` | 12 | 7d | normalizer → customer-api (quota applier), spark, billing |
 | `sales.transaction.v1` | `customer_id` | 6 | 30d | normalizer → spark, billing |
 | `normalizer.dlq.v1` | source id | 3 | 14d | normalizer → (ops, replay tool) |
 | `billing.invoice.v1` | `customer_id` | 6 | 30d | billing → spark |
+
+**Why `customer.events.v1` is not compacted:** it is an event log (created, plan changed, quota exceeded), not a
+state topic. Compaction by `customer_id` would eventually keep one event per customer and drop the history the
+billing and Spark consumers need. `docker-compose.yml` creates it with 6 partitions and 30 days of retention.
 
 Envelope fields on every event: `event_id` (UUID, idempotency key),
 `event_type`, `occurred_at`, `producer`, `schema_version`, plus a W3C
@@ -107,7 +113,7 @@ flowchart LR
     HTTP[HttpServerVerticle xN] -- local EventBus --> SVC[CustomerServiceVerticle]
     SVC --> PG1[(Postgres: customers)]
     SVC -- same TX --> OUT[(outbox table)]
-    RELAY[OutboxRelayVerticle] --> OUT
+    RELAY[AuditVerticle: outbox relay] --> OUT
     QA[UsageApplierVerticle]
   end
 
@@ -175,6 +181,12 @@ serialises on a single row lock; path 2 turns 5,000 row updates into ~25.
 The Gatling report comparing both is the headline benchmark of the repo.
 
 ### 4.2 Transactional outbox (replaces fire-and-forget audit)
+
+> **Built** in `customer-api-vertx` (2026-11-24), with these differences from the design below: the relay is the
+> existing `AuditVerticle`, not an `OutboxRelayVerticle`; it reads in `id` order under a Postgres **advisory lock**
+> (one leader at a time, the others stand by) instead of `SKIP LOCKED`, because `SKIP LOCKED` would let a later row of
+> a customer overtake an earlier one; it polls every 200 ms, batches of 100, without `LISTEN/NOTIFY`; sent rows are
+> pruned after 7 days; `/health/ready` reports the backlog. There is no `AuditLogVerticle`.
 
 The current spec's RG-05 publishes audit events on the local EventBus after the
 DB write: if the JVM dies in between, the event is lost. Instead:
@@ -312,8 +324,8 @@ looks good even if later steps slip.
 | Step | Deliverable | Done when |
 |---|---|---|
 | 0 | `platform` repo: compose stack, `portfolio-contracts` artifact (JSON Schemas, OpenAPI), CI template, this doc | `docker compose up` gives a healthy Kafka + PG; schemas validated in CI |
-| 1 | `customer-api-vertx` v1: customers, subscriptions, entitlements, sync consume, problem+json, idempotency | Testcontainers suite green; OpenAPI validation on; README with curl examples |
-| 2 | `customer-api-vertx` outbox → `customer.events.v1` + Gatling sync benchmark | Events visible in Kafka; Gatling report committed |
+| 1 | **Done** (2026-11). `customer-api-vertx` v1: customers, subscriptions, entitlements, sync consume, problem+json. **Not delivered:** idempotency (see section 12) | Testcontainers suite green (unit, integration, Cucumber e2e on the packaged image), OpenAPI validation on, 85% coverage gate, CI with GHCR publish. README has setup and test docs, but not curl examples |
+| 2 | `customer-api-vertx` outbox → `customer.events.v1` + Gatling sync benchmark | Events visible in Kafka; Gatling report committed. **Outbox done (2026-11-24); the Gatling benchmark is still to do** |
 | 3 | `data-stream-normalizer`: Kafka raw + file sources, FastParse, DLQ, dedup | Fed by load generator; DLQ + dedup proven by tests |
 | 4 | `customer-api-vertx` `UsageApplierVerticle` + sync vs async benchmark | Headline benchmark table in README |
 | 5 | `sales-analytics-spark`: bronze/silver/gold + salting comparison | 100M-row run documented with Spark UI screenshots |
@@ -331,6 +343,15 @@ looks good even if later steps slip.
   separate repo that links all the others as **git submodules** (pinned commits)
   and owns compose, contracts, load generator and dashboards.
 - **D3 — Event format.** **Decided:** JSON Schema for now, Avro deferred (section 10).
+- **D4 — Contract ownership.** **Decided (2026-11-24):** `customer-api-vertx/src/main/resources/openapi.yaml` is the
+  source of truth for the customer API. `contracts/openapi/customer-api.v1.yaml` is a copy of it, refreshed by hand
+  (`cp customer-api-vertx/src/main/resources/openapi.yaml contracts/openapi/customer-api.v1.yaml`) whenever the
+  submodule pin moves. This replaces the "platform owns the contracts and services consume the artifact" rule of
+  section 11 for the OpenAPI files. The event JSON Schemas stay owned by `platform/contracts/events/`, written to
+  match what the producer really emits.
+- **D5 — Build tool and CI.** **Decided (2026-11-24):** Maven and GitHub Actions, as in `customer-api-vertx`. This
+  supersedes the sbt and OneDev statements of sections 6, 7 and 11 and step 0 of section 8; `portfolio-contracts`
+  publishing to OneDev is dropped for now. The Scala 2.13 Spark repo can use Maven too.
 
 ## 10. Future improvements
 
@@ -347,10 +368,10 @@ platform/                      (git submodules below)
 ├── contracts/                 openapi/, events/ (JSON Schema)
 ├── docker-compose.yml
 ├── load-generator/
-├── customer-api-vertx/   -> submodule
-├── data-stream-normalizer/ -> submodule
-├── sales-analytics-spark/  -> submodule
-└── billing-service-zio/    -> submodule
+├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
+├── data-stream-normalizer/ -> submodule (not created yet)
+├── sales-analytics-spark/  -> submodule (not created yet)
+└── billing-service-zio/    -> submodule (not created yet)
 ```
 
 ### Shared contracts as a platform deliverable (decided)
@@ -374,3 +395,86 @@ project **consumes** that artifact; no project owns or copies contract files.
 - **CI:** GitHub Actions no longer applies; pipelines are defined as OneDev
   build specs (`.onedev-buildspec.yml`) running the same checks (scalafmt,
   tests, contract diffs).
+
+---
+
+## 12. As built: `customer-api-vertx` v1
+
+Linked as a submodule at `customer-api-vertx/`, pinned to commit `69fb2c4` (public repo,
+<https://github.com/bataillec/customer-api-vertx>). Its own docs have the detail: `README.md` for setup, tests and
+CI, `docs/ARCHITECTURE.md` for C4 diagrams, sequence diagrams and the schema. Update the pin with
+`git submodule update --remote customer-api-vertx` and commit it.
+
+### What it is
+
+One image, three kinds of process, each running one verticle: `HttpServerVerticle` (validates against OpenAPI,
+maps replies to HTTP), `CustomerVerticle` (rules and SQL, any number of instances) and `AuditVerticle` (the outbox
+relay: reads unsent events from Postgres and writes them to Kafka). They talk over a **Hazelcast-clustered Vert.x event bus**. Postgres 18 is the store (Flyway migrations V1 to
+V7, V7 being the `outbox` table), and Kafka 4.4 (KRaft) receives the audit events.
+
+- **Topic produced:** `customer.events.v1`, key `customer_id`, envelope v1 with the five event types of
+  `customer-event.v1.schema.json` (`CUSTOMER_CREATED`, `CUSTOMER_UPDATED`, `SUBSCRIPTION_CHANGED`, `QUOTA_EXCEEDED`, `QUOTA_CONSUMED`).
+- **Plans and feature keys that exist today:** `FREE_TIER`, `PRO`, `ENTERPRISE`, with `API_CALLS_MONTHLY` (resets
+  on the 1st, UTC) and `STORAGE_GB` (never resets). The usage generator and the normalizer must use these
+  `feature_key` values.
+- **Tests:** unit, Testcontainers integration (migrations, SQL, Kafka audit, resilience, three-node cluster) and 18
+  Cucumber scenarios against the packaged image (`mvn verify -Pe2e`).
+
+### Where it differs from this plan
+
+| # | Plan | As built | Consequence |
+|---|---|---|---|
+| 1 | Section 3 rejects a clustered event bus, and says the event bus stays inside one service | Matches in spirit: the cluster is inside the service, not between services. Kafka is the only inter-service path | No change. Note that Hazelcast has no auth or TLS (the service README lists it as a known limitation) |
+| 2 | Transactional outbox, `OutboxRelayVerticle` (4.2, step 2) | **Done** (issue #21). Each event is a row of the `outbox` table written in the transaction of its change, and `AuditVerticle` relays the rows to Kafka (see the note in 4.2) | Delivery is at-least-once: consumers deduplicate on `event_id` |
+| 3 | `Idempotency-Key` on every `POST`, `ETag`/`If-Match` on `PATCH` (section 5) | Neither. A retried `consume` after a 504 can double count. Timeouts do not cancel the work in the customer verticle | Add with step 2 or 4. Until then, a 504 on consume means "outcome unknown" |
+| 4 | URI prefix `/api/v1` | Routes are at the root: `/customers`, `/plans`, `/health/*`, `/openapi.json` | Resolved by D4: the contract in `contracts/openapi/` is now the service's file, so it has no prefix either. Section 5's `/api/v1` rule is not applied yet |
+| 5 | `/metrics` (Prometheus), OpenTelemetry, `traceparent` Kafka header | Not present. Problem responses carry a `trace_id`, and `/health/live` and `/health/ready` exist | Observability is step 7 |
+| 6 | sbt, OneDev build spec | Maven (Java 25, Scala 3), GitHub Actions, image published to GHCR (`ghcr.io/bataillec/customer-api-vertx`) | Resolved by D5. The platform compose builds the image from the submodule |
+| 7 | Postgres 16, Kafka 3.x | Postgres 18.7, Kafka 4.4.0 | Resolved: the platform `docker-compose.yml` uses the same versions |
+| 8 | `subscribe` returns `201` + `Location`, partial unique index on `ACTIVE`, list uses cursor pagination, RFC 9457 problems | Done as planned (review items 1, 5, 8 and 9 of section 6, plus section 5) | None |
+| 9 | Review item 10: jsoniter-scala or the Scala 3 enum module | Jackson codec (`JsonSupport`) | Fine, but the "jsoniter-scala" benchmark story is gone unless it is added later |
+| 10 | Review item 12: local `MessageCodec` for case classes | JSON strings over the event bus, which a clustered bus needs anyway | Closed: not worth measuring on a clustered bus |
+| 11 | Review item 2: sbt for all repos | Maven for this one | Resolved by D5 |
+
+### The `customer.events.v1` format, as really emitted
+
+Checked in the code and on a running stack (2026-11-24, at commit `69fb2c4`). The schema in
+`contracts/events/customer-event.v1.schema.json` describes exactly this, and the real events validate against it.
+
+- **Record:** key = `customer_id` as a plain string, value = a JSON object as a string, **no Kafka headers** (so no
+  `traceparent`). `acks=all`, idempotent producer, a single relay at a time, so the order per customer is kept.
+- **Envelope fields on every event:** `event_id` (random UUID), `event_type`, `occurred_at` (ISO-8601 UTC with
+  nanoseconds, e.g. `2026-11-24T21:07:44.663507534Z`), `producer` = `customer-api`, `schema_version` = `1`,
+  `customer_id`. The version was **not** bumped when the format changed: nothing consumed the topic yet.
+- **Absent fields are left out**, never `null`. The payload goes through a Postgres `JSONB` column, so the order of
+  the keys in the JSON is not the order of writing: do not depend on it.
+
+| `event_type` | Emitted when | Extra fields |
+|---|---|---|
+| `CUSTOMER_CREATED` | `POST /customers` succeeds | none: no email, no company name |
+| `CUSTOMER_UPDATED` | any `PATCH /customers/{id}` that succeeds, including a soft delete | `old_status`, `new_status` (always both, real values), `company_name` (stored value after the update, absent if the customer has none) |
+| `SUBSCRIPTION_CHANGED` | `POST /customers/{id}/subscriptions` succeeds | `plan_type`, and `previous_plan_type` unless it is the first subscription |
+| `QUOTA_EXCEEDED` | a consume is refused for lack of quota (429) | `feature_key` |
+| `QUOTA_CONSUMED` | `POST /customers/{id}/entitlements/consume` succeeds (200) | `feature_key`, `amount` (integer, >= 1), `consumed_quota` (total after the call), `allocated_quota` |
+
+What a consumer must know:
+
+1. **At-least-once.** An event is written in the transaction of its change, so a rolled back change leaves no event
+   and a committed one is not lost, even if the process dies or Kafka is down for a while. A crash between the Kafka
+   acknowledgement and the `sent_at` update publishes a row twice, with the same `event_id`: deduplicate on it.
+2. **Order is per customer only** (one key, one partition). There is no order between customers.
+3. **`CUSTOMER_UPDATED` is emitted for every successful `PATCH`**, also when the status does not change
+   (`old_status` equals `new_status`, for example a rename).
+4. **A refused consume keeps its `QUOTA_EXCEEDED` event** although the request fails. Other failures (404, 409) emit
+   nothing.
+5. **`QUOTA_CONSUMED` is an audit event, not a metering feed.** It costs one `INSERT` in the consume transaction.
+   Usage and revenue at volume still come from `usage.recorded.v1`, which it does not replace.
+6. **An event does not carry the whole new state** (no email, no entitlements). A consumer that needs it has to call
+   the API or keep its own state from the events.
+7. The Avro drafts in `contracts/events/avro-draft/` were written for the planned format and do not match this
+   one. They are not updated.
+
+### Not delivered from step 1
+
+Idempotency (row 3), curl examples in the README, and the `/metrics` endpoint. Everything else in the step 1 "done
+when" column is met.
