@@ -325,7 +325,7 @@ looks good even if later steps slip.
 |---|---|---|
 | 0 | `platform` repo: compose stack, `portfolio-contracts` artifact (JSON Schemas, OpenAPI), CI template, this doc | `docker compose up` gives a healthy Kafka + PG; schemas validated in CI |
 | 1 | **Done** (2026-11). `customer-api-vertx` v1: customers, subscriptions, entitlements, sync consume, problem+json. **Not delivered:** idempotency (see section 12) | Testcontainers suite green (unit, integration, Cucumber e2e on the packaged image), OpenAPI validation on, 85% coverage gate, CI with GHCR publish. README has setup and test docs, but not curl examples |
-| 2 | `customer-api-vertx` outbox → `customer.events.v1` + Gatling sync benchmark | Events visible in Kafka; Gatling report committed. **Outbox done (2026-11-24); the Gatling benchmark is still to do** |
+| 2 | `customer-api-vertx` outbox → `customer.events.v1` + Gatling sync benchmark | Events visible in Kafka; Gatling report committed. **Outbox and the Gatling benchmark done (2026-11-24)**. The 5,000 rps target is **not reached**: see section 13 |
 | 3 | `data-stream-normalizer`: Kafka raw + file sources, FastParse, DLQ, dedup | Fed by load generator; DLQ + dedup proven by tests |
 | 4 | `customer-api-vertx` `UsageApplierVerticle` + sync vs async benchmark | Headline benchmark table in README |
 | 5 | `sales-analytics-spark`: bronze/silver/gold + salting comparison | 100M-row run documented with Spark UI screenshots |
@@ -367,7 +367,7 @@ looks good even if later steps slip.
 platform/                      (git submodules below)
 ├── contracts/                 openapi/, events/ (JSON Schema)
 ├── docker-compose.yml
-├── load-generator/
+├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
 ├── data-stream-normalizer/ -> submodule (not created yet)
 ├── sales-analytics-spark/  -> submodule (not created yet)
@@ -478,3 +478,29 @@ What a consumer must know:
 
 Idempotency (row 3), curl examples in the README, and the `/metrics` endpoint. Everything else in the step 1 "done
 when" column is met.
+
+---
+
+## 13. Measured: the consume endpoint (2026-11-24)
+
+First benchmark, by `load-generator/` (Gatling, Maven, public API only). Full tables, conditions and caveats:
+[`load-generator/results.md`](../load-generator/results.md). One run per cell, on a laptop (i7-8550U, 4 cores) that also
+ran the generator and the whole stack, so these are **lower bounds for the service**, not its limits.
+
+| Question | Answer |
+|---|---|
+| Target of section 7: 5,000 rps, p99 < 20 ms | **Not reached.** p99 < 20 ms up to 750 rps (many customers). Degraded at 875 to 1,000 rps. Collapse from 2,000 rps (about 70% of the requests fail) |
+| Event-loop-blocked warnings | 0 in every run |
+| One hot customer (build step 4's "before") | about 300 rps. 30% of the requests fail at 500 rps |
+| Does the outbox keep up? | With many customers, yes (backlog under 250 events). With one hot customer, no: the backlog grows from 200 rps on (1,391 events, then 6,188 at 300 rps), and events are seconds late |
+| Cost of the outbox (`23ba812` against `69fb2c4`) | Not visible with many customers. Possibly a lower ceiling for the hot customer, from one run each: to be repeated |
+| Bottleneck | **Not identified.** No reliable CPU data, no profile. Candidates: the row lock and commit in Postgres, the single `HttpServerVerticle`, the pool of 16 connections per node, the machine |
+
+What follows from it:
+
+1. The relay sends the events of one customer one after the other, each acknowledged before the next. That is what
+   keeps their order, and it limits a hot customer's audit trail to under 200 events per second. A relay that sends
+   a batch of one customer in a single produce call, still in order, would lift that. Worth an issue in the service.
+2. The asynchronous usage applier of step 4 is justified by a number now: one customer cannot go much beyond 300 rps
+   synchronously on this machine.
+3. Before optimising anything, profile (a Gatling run with the Postgres statistics and a JFR recording of the services).

@@ -7,11 +7,24 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Project | Submodule | State |
 |---|---|---|
 | [customer-api-vertx](https://github.com/bataillec/customer-api-vertx) | `customer-api-vertx/` | v1 and the transactional outbox are done (build steps 1 and 2, except the Gatling benchmark). Idempotency and the usage applier are still to do |
+| load-generator | `load-generator/` | Gatling benchmark of the consume endpoint (build step 2). First results below |
 | data-stream-normalizer | not yet | next (build step 3) |
 | sales-analytics-spark | not yet | not started |
 | billing-service-zio | not yet | not started |
 
 Where the built service differs from the plan: [section 12 of the architecture doc](docs/ARCHITECTURE.md#12-as-built-customer-api-vertx-v1).
+
+## Benchmark
+
+`load-generator/` drives the packaged stack with Gatling, through its public API only (`./run.sh spread`, see its
+[README](load-generator/README.md)). First results, on a laptop that also runs the stack
+([details and caveats](load-generator/results.md)):
+
+| | Result |
+|---|---|
+| Many customers | p99 < 20 ms up to about 750 rps. Degraded at 875 to 1,000 rps. Collapse from 2,000 rps |
+| One hot customer | about 300 rps |
+| Target (5,000 rps, p99 < 20 ms) | **not reached** |
 
 ## Getting the code
 
