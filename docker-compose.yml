@@ -2,6 +2,7 @@
 #
 #   docker compose up -d                     # Postgres, Kafka, Kafka UI, topics
 #   docker compose --profile apis up -d --build   # + customer-api-vertx (1 http, 2 customer, 1 audit)
+#   docker compose --profile streaming up -d      # + data-stream-normalizer (image from GHCR)
 #
 # Needs the submodules: git submodule update --init
 # Credentials are for local use only.
@@ -75,6 +76,19 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
           --topic customer.events.v1 --partitions 6 --replication-factor 1 \
           --config retention.ms=2592000000
+        # Topics of data-stream-normalizer (docs/ARCHITECTURE.md, section 3.1)
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic usage.raw.v1 --partitions 12 --replication-factor 1 \
+          --config retention.ms=259200000
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic usage.recorded.v1 --partitions 12 --replication-factor 1 \
+          --config retention.ms=604800000
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic sales.transaction.v1 --partitions 6 --replication-factor 1 \
+          --config retention.ms=2592000000
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic normalizer.dlq.v1 --partitions 3 --replication-factor 1 \
+          --config retention.ms=1209600000
 
   # Browse the topics at http://localhost:8090
   kafka-ui:
@@ -127,6 +141,18 @@ services:
       - customer-1
       - customer-2
       - audit
+
+  # data-stream-normalizer: usage.raw.v1 -> usage.recorded.v1, failures to normalizer.dlq.v1.
+  # Image published by the CI of the service; build it locally with `mise run stage && docker build` in its folder.
+  normalizer:
+    image: ghcr.io/bataillec/data-stream-normalizer:${NORMALIZER_TAG:-main}
+    restart: unless-stopped
+    profiles: [streaming]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
 
 # Hazelcast (5701) is deliberately not published: the cluster has no authentication
 volumes:

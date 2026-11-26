@@ -1,3 +1,6 @@
 [submodule "customer-api-vertx"]
 	path = customer-api-vertx
 	url = https://github.com/bataillec/customer-api-vertx.git
+[submodule "data-stream-normalizer"]
+	path = data-stream-normalizer
+	url = https://github.com/bataillec/data-stream-normalizer.git

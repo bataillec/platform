@@ -4,9 +4,9 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **in progress** (updated 2026-11-24). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; steps 2 to 7 are not started. Section 12 lists where the built service differs from
-this plan.
+Status: **in progress** (updated 2026-11-26). Build step 1 (`customer-api-vertx` v1) is done and
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its first milestone (M1) done and is linked too;
+the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
 
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (not created yet)
+├── data-stream-normalizer/ -> submodule (present, M1, pinned at 050638b)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -504,3 +504,31 @@ What follows from it:
 2. The asynchronous usage applier of step 4 is justified by a number now: one customer cannot go much beyond 300 rps
    synchronously on this machine.
 3. Before optimising anything, profile (a Gatling run with the Postgres statistics and a JFR recording of the services).
+
+---
+
+## 14. As built: `data-stream-normalizer` M1
+
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `050638b` (public repo,
+<https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
+Only milestone M1 of its plan exists. Where it differs from section 4.3:
+
+| Plan | As built |
+|---|---|
+| Sources merged (Kafka, files, HTTP) | Kafka raw (`usage.raw.v1`) only. CSV and HTTP ingest are M4 |
+| Dedup with Bloom filter buckets and Postgres `seen_events` | Not there yet (M2). The service emits a deterministic `event_id`, UUIDv5 of `KAFKA:<source_record_id>`, so a record read twice gives the same id and the consumers can deduplicate |
+| `source_record_id` may be null | Required, and a string. When the raw record has none, the service uses a SHA-256 hash (first 16 bytes, hex) of customer, feature, amount and time. Two legitimately identical records then collapse into one. The schema `usage-recorded.v1` was changed in place (no `null`, required), as nothing consumes the topic yet |
+| `customer_id` could be resolved from other keys | Not resolved: it must already be a UUID, otherwise the record goes to the DLQ (`INVALID_CUSTOMER_ID`) |
+| `feature_key` free text up to 100 characters | Allow-list in the service configuration (`API_CALLS_MONTHLY`, `STORAGE_GB`), written in upper case with `_`. An unknown key goes to the DLQ (`UNKNOWN_FEATURE`) |
+| Offsets committed in batches after the write | As planned: records are written in batches (500 records or 100 ms), then their offsets are committed. At-least-once, and the `event_id` is stable on a replay |
+| DLQ record | JSON with `error_code`, `reason`, `source_topic`, `source_partition`, `source_offset`, `failed_at`, the original `payload`, and `source_key` and `traceparent` when present. Eight error codes, listed in the service README. `normalizer.dlq.v1` has no JSON Schema yet |
+
+Proven by an integration test with a real Kafka (Testcontainers): valid records arrive on `usage.recorded.v1` and
+validate against the JSON Schema (with format checks), invalid ones arrive on the DLQ with their original payload, the
+committed offsets cover every record, and a record sent twice produces the same `event_id`. The test uses copies of the
+two schemas, kept in the service repo; refresh them when the schemas here change.
+
+**Not measured.** There is no throughput number yet: the 20,000 records/s target of section 7 is untested until M6.
+
+**Compose.** `kafka-init` now creates the four topics of section 3.1, and `docker compose --profile streaming up -d`
+starts the service from its GHCR image. Nothing feeds `usage.raw.v1` until the load generator does (M3).
