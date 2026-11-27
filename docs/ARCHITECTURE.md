@@ -5,7 +5,7 @@
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
 Status: **in progress** (updated 2026-11-26). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its first milestone (M1) done and is linked too;
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its first two milestones (M1, M2) done and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (present, M1, pinned at 050638b)
+├── data-stream-normalizer/ -> submodule (present, M2, pinned at 3d0c5cc)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -507,16 +507,16 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1
+## 14. As built: `data-stream-normalizer` M1 and M2
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `050638b` (public repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `3d0c5cc` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Only milestone M1 of its plan exists. Where it differs from section 4.3:
+Milestones M1 and M2 of its plan exist. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
 | Sources merged (Kafka, files, HTTP) | Kafka raw (`usage.raw.v1`) only. CSV and HTTP ingest are M4 |
-| Dedup with Bloom filter buckets and Postgres `seen_events` | Not there yet (M2). The service emits a deterministic `event_id`, UUIDv5 of `KAFKA:<source_record_id>`, so a record read twice gives the same id and the consumers can deduplicate |
+| Dedup with Bloom filter buckets and Postgres `seen_events` | Done (M2). A Bloom filter per source partition (two buckets, rotated every 10 minutes) answers "never seen"; only a "maybe" is checked in the `seen_events` table of the `normalizer` database (rows purged after 3 days). A filter younger than one bucket answers "maybe" to everything, so after a restart every id goes to Postgres. Ids are recorded after the Kafka write is acknowledged and before the offsets are committed. When Postgres is down the service continues on the in-memory tier, so duplicates can get through: they carry the same `event_id` (UUIDv5 of `KAFKA:<source_record_id>`) and the consumers still have to deduplicate. The window is per partition: the same record under two different keys can land in two partitions and is then missed once the filters are warm |
 | `source_record_id` may be null | Required, and a string. When the raw record has none, the service uses a SHA-256 hash (first 16 bytes, hex) of customer, feature, amount and time. Two legitimately identical records then collapse into one. The schema `usage-recorded.v1` was changed in place (no `null`, required), as nothing consumes the topic yet |
 | `customer_id` could be resolved from other keys | Not resolved: it must already be a UUID, otherwise the record goes to the DLQ (`INVALID_CUSTOMER_ID`) |
 | `feature_key` free text up to 100 characters | Allow-list in the service configuration (`API_CALLS_MONTHLY`, `STORAGE_GB`), written in upper case with `_`. An unknown key goes to the DLQ (`UNKNOWN_FEATURE`) |
@@ -525,10 +525,10 @@ Only milestone M1 of its plan exists. Where it differs from section 4.3:
 
 Proven by an integration test with a real Kafka (Testcontainers): valid records arrive on `usage.recorded.v1` and
 validate against the JSON Schema (with format checks), invalid ones arrive on the DLQ with their original payload, the
-committed offsets cover every record, and a record sent twice produces the same `event_id`. The test uses copies of the
+committed offsets cover every record, and a record sent twice produces one output, and re-reading the whole raw topic with an empty filter (a restart) produces no new output. The tests use copies of the
 two schemas, kept in the service repo; refresh them when the schemas here change.
 
 **Not measured.** There is no throughput number yet: the 20,000 records/s target of section 7 is untested until M6.
 
 **Compose.** `kafka-init` now creates the four topics of section 3.1, and `docker compose --profile streaming up -d`
-starts the service from its GHCR image. Nothing feeds `usage.raw.v1` until the load generator does (M3).
+starts the service from its GHCR image. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. Nothing feeds `usage.raw.v1` until the load generator does (M3).
