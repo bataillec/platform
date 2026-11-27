@@ -142,7 +142,31 @@ services:
       - customer-2
       - audit
 
-  # data-stream-normalizer: usage.raw.v1 -> usage.recorded.v1, failures to normalizer.dlq.v1.
+  # Creates the `normalizer` role and database (seen_events of data-stream-normalizer), then exits. Idempotent.
+  # A script in docker-entrypoint-initdb.d would only run on an empty volume, not on an existing pgdata.
+  # The service creates its own tables (Flyway), it only needs the empty database.
+  postgres-init:
+    image: docker.io/postgres:18.7
+    restart: "no"
+    profiles: [streaming]
+    environment:
+      PGHOST: postgres
+      PGUSER: customers
+      PGDATABASE: customers
+      PGPASSWORD: customers
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'normalizer'" | grep -q 1 \
+          || psql -c "CREATE ROLE normalizer LOGIN PASSWORD 'normalizer'"
+        psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'normalizer'" | grep -q 1 \
+          || psql -c "CREATE DATABASE normalizer OWNER normalizer"
+
+  # data-stream-normalizer: usage.raw.v1 -> usage.recorded.v1, failures to normalizer.dlq.v1, duplicates dropped.
   # Image published by the CI of the service; build it locally with `mise run stage && docker build` in its folder.
   normalizer:
     image: ghcr.io/bataillec/data-stream-normalizer:${NORMALIZER_TAG:-main}
@@ -150,8 +174,14 @@ services:
     profiles: [streaming]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: normalizer
+      POSTGRES_USER: normalizer
+      POSTGRES_PASSWORD: normalizer
     depends_on:
       kafka-init:
+        condition: service_completed_successfully
+      postgres-init:
         condition: service_completed_successfully
 
 # Hazelcast (5701) is deliberately not published: the cluster has no authentication
