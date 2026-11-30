@@ -4,8 +4,8 @@
 `http://localhost:8080`), so they need no change in the services and measure the packaged stack of
 `../docker-compose.yml`.
 
-Today: the synchronous quota check of `customer-api-vertx`, `POST /customers/{id}/entitlements/consume`. The same
-project will host the usage generator of `data-stream-normalizer` (build step 3).
+Today: the synchronous quota check of `customer-api-vertx`, `POST /customers/{id}/entitlements/consume` (Gatling), and
+the usage feed of `data-stream-normalizer` (build step 3, [below](#usage-feed-for-data-stream-normalizer)).
 
 ## Run
 
@@ -78,3 +78,36 @@ ENTERPRISE 10 000 000), because the 429s would hide the result.
 - Latency measured by Gatling includes the generator's own queueing when it is saturated (`connections`).
 
 Results of the reference runs: [results.md](results.md).
+
+## Usage feed for `data-stream-normalizer`
+
+Gatling has no Kafka support in its open source edition, so `UsageFeed` is a plain Java program of the same project. It
+writes to `usage.raw.v1` through the host listener of the broker (`localhost:29092`), then reads `usage.recorded.v1` and
+`normalizer.dlq.v1` and compares them with what it expected.
+
+```
+docker compose --profile streaming up -d      # NORMALIZER_TAG=local to use an image built in the submodule
+cd load-generator
+./run-usage.sh                                # 100 000 records at 5000/s
+./run-usage.sh -Drate=20000 -Drecords=500000
+```
+
+The mix is seeded (`seed`), so a run is reproducible: unique valid records in the three spellings of the normalizer
+README, exact duplicates of earlier records (same key, another spelling), and malformed records of six kinds, one per
+error code it can be made to produce. Every `source_record_id` carries the run id, so the check ignores whatever else is
+on the topics. The exit code is 1 when the number of records on `usage.recorded.v1` (and of distinct `event_id`) differs
+from the number of unique valid records, or when the dead letters per `error_code` differ from the malformed ones sent.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `kafka` | `localhost:29092` | bootstrap servers |
+| `rate` | `5000` | records sent per second (`0`: as fast as possible) |
+| `records` | `100000` | records of the run |
+| `customers` | `1000` | distinct customer UUIDs |
+| `duplicatePercent` | `5` | share of records that repeat an earlier one |
+| `malformedPercent` | `2` | share of malformed records |
+| `drainTimeoutSeconds` | `120` | how long to wait for the outputs after the last send |
+| `seed` | `42` | the random seed of the mix |
+
+It prints the send rate, the time from the last send to the last expected output, and an end to end rate. The services
+share the machine with the generator and the broker: read the number as a floor, not as the target of section 7.

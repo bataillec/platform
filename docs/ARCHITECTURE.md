@@ -507,11 +507,11 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1 and M2
+## 14. As built: `data-stream-normalizer` M1, M2 and M3
 
 Linked as a submodule at `data-stream-normalizer/`, pinned to commit `3d0c5cc` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Milestones M1 and M2 of its plan exist. Where it differs from section 4.3:
+Milestones M1 and M2 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
@@ -528,7 +528,15 @@ validate against the JSON Schema (with format checks), invalid ones arrive on th
 committed offsets cover every record, and a record sent twice produces one output, and re-reading the whole raw topic with an empty filter (a restart) produces no new output. The tests use copies of the
 two schemas, kept in the service repo; refresh them when the schemas here change.
 
-**Not measured.** There is no throughput number yet: the 20,000 records/s target of section 7 is untested until M6.
+**Fed by the load generator (M3).** `load-generator/run-usage.sh` produces a seeded mix (valid records in three spellings,
+5% duplicates, 2% malformed of six kinds) and checks the outputs by count: valid records once on `usage.recorded.v1`, every
+duplicate dropped, each malformed kind on the DLQ under its `error_code`. It passed at 2,000/s (20,000 records) and at
+20,000/s (500,000 records: 465,391 valid, 23,000 duplicates dropped, 9,837 dead letters, all exact).
+
+**First throughput number (2026-11-30, not a benchmark).** Sending at 20,000/s, the normalizer emptied the topic 15 s after
+the last send: about 12,500 records/s end to end. Everything ran on one machine (generator, one broker, Postgres and the
+service in containers, the service at about 60% of one CPU), so it is a floor. The 20,000 records/s target of section 7 is
+still to be proven with the JMH and replay work of M6.
 
 **Compose.** `kafka-init` now creates the four topics of section 3.1, and `docker compose --profile streaming up -d`
-starts the service from its GHCR image. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. Nothing feeds `usage.raw.v1` until the load generator does (M3).
+starts the service from its GHCR image. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. `load-generator/run-usage.sh` feeds `usage.raw.v1`.
