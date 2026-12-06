@@ -1,0 +1,1 @@
+{"event_id":"2b7d9a44-1c3e-5f60-8a1b-7e4d2c9f0a35","event_type":"USAGE_RECORDED","occurred_at":"2026-11-25T10:00:05Z","producer":"data-stream-normalizer","schema_version":1,"customer_id":"0b1f6c1e-3c1d-4f8e-9d7a-5a2c8e4b7f10","feature_key":"STORAGE_GB","amount":5,"source":"CSV","source_record_id":"usage-2026-11.csv:2"}

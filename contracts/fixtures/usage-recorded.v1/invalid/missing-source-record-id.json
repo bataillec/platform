@@ -1,0 +1,1 @@
+{"event_id":"6f1c0f0e-8d52-5b0e-9a53-0c4c5d1a7e21","event_type":"USAGE_RECORDED","occurred_at":"2026-11-25T10:00:00Z","producer":"data-stream-normalizer","schema_version":1,"customer_id":"0b1f6c1e-3c1d-4f8e-9d7a-5a2c8e4b7f10","feature_key":"API_CALLS_MONTHLY","amount":1200,"source":"KAFKA"}

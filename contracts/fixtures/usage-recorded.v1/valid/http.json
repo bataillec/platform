@@ -1,0 +1,1 @@
+{"event_id":"9c0e3b18-7a64-5d2f-b5c1-3f8a6e1d4b72","event_type":"USAGE_RECORDED","occurred_at":"2026-11-25T10:00:09.123Z","producer":"data-stream-normalizer","schema_version":1,"customer_id":"0b1f6c1e-3c1d-4f8e-9d7a-5a2c8e4b7f10","feature_key":"API_CALLS_MONTHLY","amount":1,"source":"HTTP","source_record_id":"3f2a9c51d07e48b6a1c0e5d7b2f94a68"}
