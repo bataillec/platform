@@ -4,8 +4,8 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **in progress** (updated 2026-11-26). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its first two milestones (M1, M2) done and is linked too;
+Status: **in progress** (updated 2026-12-06). Build step 1 (`customer-api-vertx` v1) is done and
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its first four milestones (M0 to M3, the last one in `load-generator`) done and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (present, M2, pinned at 3d0c5cc)
+├── data-stream-normalizer/ -> submodule (present, M3, pinned at fb66974)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -509,7 +509,7 @@ What follows from it:
 
 ## 14. As built: `data-stream-normalizer` M1, M2 and M3
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `3d0c5cc` (public repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `fb66974` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
 Milestones M1 and M2 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
