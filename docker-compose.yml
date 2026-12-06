@@ -2,7 +2,7 @@
 #
 #   docker compose up -d                     # Postgres, Kafka, Kafka UI, topics
 #   docker compose --profile apis up -d --build   # + customer-api-vertx (1 http, 2 customer, 1 audit)
-#   docker compose --profile streaming up -d      # + data-stream-normalizer (image from GHCR)
+#   docker compose --profile streaming up -d      # + data-stream-normalizer (image from GHCR; CSV drop folder, POST :8081/ingest)
 #
 # Needs the submodules: git submodule update --init
 # Credentials are for local use only.
@@ -166,8 +166,21 @@ services:
         psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'normalizer'" | grep -q 1 \
           || psql -c "CREATE DATABASE normalizer OWNER normalizer"
 
-  # data-stream-normalizer: usage.raw.v1 -> usage.recorded.v1, failures to normalizer.dlq.v1, duplicates dropped.
-  # Image published by the CI of the service; build it locally with `mise run stage && docker build` in its folder.
+  # Makes the CSV drop folder writable by the `app` user of the image (a system user, uid not fixed), then exits.
+  # Runs as root from the same image; a bind mount keeps the host owner, so a plain mkdir on the host is not enough.
+  normalizer-init:
+    image: ghcr.io/bataillec/data-stream-normalizer:${NORMALIZER_TAG:-main}
+    restart: "no"
+    profiles: [streaming]
+    user: "0"
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /var/lib/normalizer/csv && chmod 0777 /var/lib/normalizer/csv"]
+    volumes:
+      - ${NORMALIZER_CSV_DIR:-./data/normalizer-csv}:/var/lib/normalizer/csv
+
+  # data-stream-normalizer: usage.raw.v1, CSV files and POST /ingest -> usage.recorded.v1, failures to normalizer.dlq.v1,
+  # duplicates dropped. Image published by the CI of the service; build it locally with `mise run stage && docker build`
+  # in its folder. CSV: drop files into ${NORMALIZER_CSV_DIR} (default ./data/normalizer-csv) by writing elsewhere and
+  # renaming them in. The service creates processed/ and failed/ there. No health endpoint: `docker compose logs normalizer`.
   normalizer:
     image: ghcr.io/bataillec/data-stream-normalizer:${NORMALIZER_TAG:-main}
     restart: unless-stopped
@@ -178,10 +191,20 @@ services:
       POSTGRES_DB: normalizer
       POSTGRES_USER: normalizer
       POSTGRES_PASSWORD: normalizer
+      CSV_ENABLED: "true"
+      CSV_INPUT_DIR: /var/lib/normalizer/csv
+      HTTP_ENABLED: "true"
+      HTTP_PORT: 8081
+    ports:
+      - "${NORMALIZER_HTTP_PORT:-8081}:8081"
+    volumes:
+      - ${NORMALIZER_CSV_DIR:-./data/normalizer-csv}:/var/lib/normalizer/csv
     depends_on:
       kafka-init:
         condition: service_completed_successfully
       postgres-init:
+        condition: service_completed_successfully
+      normalizer-init:
         condition: service_completed_successfully
 
 # Hazelcast (5701) is deliberately not published: the cluster has no authentication
