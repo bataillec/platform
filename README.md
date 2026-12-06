@@ -8,7 +8,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 |---|---|---|
 | [customer-api-vertx](https://github.com/bataillec/customer-api-vertx) | `customer-api-vertx/` | v1, the transactional outbox and the Gatling benchmark are done (build steps 1 and 2). Idempotency and the usage applier are still to do |
 | load-generator | `load-generator/` | Gatling benchmark of the consume endpoint (build step 2) and the usage feed of the normalizer (`run-usage.sh`, M3). First results below |
-| [data-stream-normalizer](https://github.com/bataillec/data-stream-normalizer) | `data-stream-normalizer/` | M1 and M2 done (Kafka raw JSON to `usage.recorded.v1`, DLQ, dedup with Bloom filter and Postgres). Fed by the load generator (M3, about 12,500 records/s end to end on one machine). CSV and HTTP sources, sales events, benchmark and replay are still to do |
+| [data-stream-normalizer](https://github.com/bataillec/data-stream-normalizer) | `data-stream-normalizer/` | M1, M2 and M4 done: Kafka raw JSON, CSV files and HTTP ingest (`503` backpressure) to `usage.recorded.v1`, DLQ, dedup with Bloom filter and Postgres. Fed by the load generator (M3, about 12,500 records/s end to end on one machine). Sales events, benchmark and replay are still to do |
 | sales-analytics-spark | not yet | not started |
 | billing-service-zio | not yet | not started |
 

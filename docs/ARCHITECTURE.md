@@ -5,7 +5,7 @@
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
 Status: **in progress** (updated 2026-12-06). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its first four milestones (M0 to M3, the last one in `load-generator`) done and is linked too;
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M4 done (M3, the feed, lives in `load-generator`) and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (present, M3, pinned at fb66974)
+├── data-stream-normalizer/ -> submodule (present, M4, pinned at 59c5d6d)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -507,15 +507,18 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1, M2 and M3
+## 14. As built: `data-stream-normalizer` M1 to M4
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `fb66974` (public repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `59c5d6d` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Milestones M1 and M2 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
+Milestones M1, M2 and M4 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
-| Sources merged (Kafka, files, HTTP) | Kafka raw (`usage.raw.v1`) only. CSV and HTTP ingest are M4 |
+| Sources merged (Kafka, files, HTTP) | Done (M4), all three feed the same parse, dedup and write path. Kafka raw JSON (`usage.raw.v1`); CSV files dropped in a folder (`source` = `CSV`, polled every 5 s, no multi-line fields); `POST /ingest` on port 8081 (`source` = `HTTP`). Log files (`source` = `LOG`) are not built |
+| HTTP ingest answers `503 + Retry-After` when the queue is full | Done. `202 {"accepted":n}` means **queued, not durable**: the records reach Kafka afterwards, and are lost if the process crashes before that. A client that loses the response posts again (ids are stable, dedup drops the repeats). `503` is all or nothing, at 10,000 records accepted and not yet acknowledged by Kafka. A Kafka outage fills the queue, so clients see `503`. `400` for a body that is not JSON, `413` above 1 MiB. No health endpoint |
+| CSV files | A file is moved to `processed/` when all its rows were acknowledged, to `failed/` when it has no usable header, and stays (read again) if Kafka fails. Without an `id` column the record id is `<file>:<line>`, so the same file dropped again produces the same `event_id`s and dedup drops them. Bad rows go to the DLQ (`INVALID_CSV` is the new code) and are **written to the DLQ again** when the file is dropped again, since only valid events are deduplicated |
+| DLQ keys | Kafka: the source key. CSV: the file name (`source_topic` = `csv:<file>`, `source_offset` = line number). HTTP: `X-Source-Id`, default `http`, with a sequence number that restarts at 0 with the process |
 | Dedup with Bloom filter buckets and Postgres `seen_events` | Done (M2). A Bloom filter per source partition (two buckets, rotated every 10 minutes) answers "never seen"; only a "maybe" is checked in the `seen_events` table of the `normalizer` database (rows purged after 3 days). A filter younger than one bucket answers "maybe" to everything, so after a restart every id goes to Postgres. Ids are recorded after the Kafka write is acknowledged and before the offsets are committed. When Postgres is down the service continues on the in-memory tier, so duplicates can get through: they carry the same `event_id` (UUIDv5 of `KAFKA:<source_record_id>`) and the consumers still have to deduplicate. The window is per partition: the same record under two different keys can land in two partitions and is then missed once the filters are warm |
 | `source_record_id` may be null | Required, and a string. When the raw record has none, the service uses a SHA-256 hash (first 16 bytes, hex) of customer, feature, amount and time. Two legitimately identical records then collapse into one. The schema `usage-recorded.v1` was changed in place (no `null`, required), as nothing consumes the topic yet |
 | `customer_id` could be resolved from other keys | Not resolved: it must already be a UUID, otherwise the record goes to the DLQ (`INVALID_CUSTOMER_ID`) |
@@ -539,4 +542,8 @@ service in containers, the service at about 60% of one CPU), so it is a floor. T
 still to be proven with the JMH and replay work of M6.
 
 **Compose.** `kafka-init` now creates the four topics of section 3.1, and `docker compose --profile streaming up -d`
-starts the service from its GHCR image. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. `load-generator/run-usage.sh` feeds `usage.raw.v1`.
+starts the service from its GHCR image, with the CSV source on (drop folder `./data/normalizer-csv` on the host, overridable with
+`NORMALIZER_CSV_DIR`) and `POST /ingest` published on `localhost:8081` (`NORMALIZER_HTTP_PORT`). The image runs as a non-root
+system user, so a `normalizer-init` job (root, same image) makes the folder world-writable before the service starts;
+files created by the service in `processed/` and `failed/` belong to that user on the host. Drop CSV files by writing them elsewhere
+and renaming them into the folder. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. `load-generator/run-usage.sh` feeds `usage.raw.v1`.
