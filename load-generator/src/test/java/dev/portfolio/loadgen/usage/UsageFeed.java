@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.kafka.clients.admin.Admin;
@@ -41,7 +42,13 @@ public final class UsageFeed {
     private static final String RECORDED = System.getProperty("recordedTopic", "usage.recorded.v1");
     private static final String DLQ = System.getProperty("dlqTopic", "normalizer.dlq.v1");
     private static final int RATE = Integer.getInteger("rate", 5000);
-    private static final int RECORDS = Integer.getInteger("records", 100_000);
+    /** {@code rate:seconds,...}: a run at changing rates (a burst). Overrides {@code rate} and {@code records}. */
+    private static final List<int[]> PHASES = parsePhases(System.getProperty("phases", ""));
+    private static final int RECORDS = PHASES.isEmpty()
+            ? Integer.getInteger("records", 100_000)
+            : PHASES.stream().mapToInt(p -> p[0] * p[1]).sum();
+    /** A shell command run once everything is sent, for example to start the service on a pre-filled topic. */
+    private static final String AFTER_SEND = System.getProperty("afterSend", "");
     private static final int CUSTOMERS = Integer.getInteger("customers", 1000);
     private static final double DUPLICATE_PERCENT = Double.parseDouble(System.getProperty("duplicatePercent", "5"));
     private static final double MALFORMED_PERCENT = Double.parseDouble(System.getProperty("malformedPercent", "2"));
@@ -61,19 +68,29 @@ public final class UsageFeed {
 
     public static void main(String[] args) throws Exception {
         Plan plan = Plan.build();
-        System.out.printf("run %s: %d records to %s at %d/s (%d valid, %d duplicates, %d malformed)%n",
-                RUN_ID, plan.total(), RAW, RATE, plan.valid, plan.duplicates, plan.malformed());
+        System.out.printf("run %s: %d records to %s at %s (%d valid, %d duplicates, %d malformed)%n",
+                RUN_ID, plan.total(), RAW, PHASES.isEmpty() ? RATE + "/s" : "phases " + System.getProperty("phases"),
+                plan.valid, plan.duplicates, plan.malformed());
 
         Map<TopicPartition, Long> recordedStart = endOffsets(RECORDED);
         Map<TopicPartition, Long> dlqStart = endOffsets(DLQ);
 
+        long startMillis = System.currentTimeMillis();
         long sendNanos = produce(plan);
+        if (!AFTER_SEND.isEmpty()) {
+            int exit = new ProcessBuilder("sh", "-c", AFTER_SEND).inheritIO().start().waitFor();
+            if (exit != 0) {
+                System.err.println("afterSend failed with exit code " + exit);
+                System.exit(2);
+            }
+        }
 
         long drainStart = System.nanoTime();
         Outcome out = collect(recordedStart, dlqStart, plan);
         long drainNanos = out.reachedNanos - drainStart;
 
         report(plan, out, sendNanos, drainNanos);
+        reportTimings(out, startMillis);
         System.exit(out.matches(plan) ? 0 : 1);
     }
 
@@ -176,13 +193,12 @@ public final class UsageFeed {
         try (KafkaProducer<String, String> producer = new KafkaProducer<>(props)) {
             long n = 0;
             for (String[] message : plan.messages()) {
-                if (RATE > 0) {
-                    long due = start + n * 1_000_000_000L / RATE;
+                long offset = dueNanos(n);
+                if (offset > 0) {
                     long wait;
-                    while ((wait = due - System.nanoTime()) > 0) {
-                        if (wait > 1_000_000L) {
-                            Thread.onSpinWait();
-                        }
+                    while ((wait = start + offset - System.nanoTime()) > 0) {
+                        // sleep rather than spin: the generator shares the CPUs with the service it measures
+                        LockSupport.parkNanos(wait);
                     }
                 }
                 producer.send(new ProducerRecord<>(RAW, message[0], message[1]), (metadata, error) -> {
@@ -202,12 +218,59 @@ public final class UsageFeed {
         return took;
     }
 
+    private static List<int[]> parsePhases(String spec) {
+        List<int[]> phases = new ArrayList<>();
+        for (String phase : spec.split(",")) {
+            if (!phase.isBlank()) {
+                String[] parts = phase.trim().split(":");
+                phases.add(new int[] {Integer.parseInt(parts[0]), Integer.parseInt(parts[1])});
+            }
+        }
+        return phases;
+    }
+
+    /** When record {@code n} is due, from the start of the sending. 0 when the rate is unlimited. */
+    private static long dueNanos(long n) {
+        if (PHASES.isEmpty()) {
+            return RATE > 0 ? n * 1_000_000_000L / RATE : 0;
+        }
+        long before = 0;
+        long elapsed = 0;
+        for (int[] phase : PHASES) {
+            long count = (long) phase[0] * phase[1];
+            if (n < before + count) {
+                return elapsed + (n - before) * 1_000_000_000L / phase[0];
+            }
+            before += count;
+            elapsed += phase[1] * 1_000_000_000L;
+        }
+        return elapsed;
+    }
+
     // ---- checking ---------------------------------------------------------------------------------------------
 
-    private record Outcome(long recorded, long distinctEventIds, long distinctSourceIds, Map<String, Long> dlqByCode, long reachedNanos) {
+    private record Outcome(long recorded, long distinctEventIds, long distinctSourceIds, Map<String, Long> dlqByCode, long reachedNanos,
+            Span recordedSpan, Span dlqSpan, List<long[]> arrivals) {
         boolean matches(Plan plan) {
             return recorded == plan.valid && distinctEventIds == plan.valid && distinctSourceIds == plan.valid
                     && dlqByCode.equals(plan.malformedByCode);
+        }
+    }
+
+    /** First and last timestamp of the records of this run on a topic. */
+    private static final class Span {
+        long first = Long.MAX_VALUE;
+        long last;
+        long count;
+
+        void add(long timestamp) {
+            first = Math.min(first, timestamp);
+            last = Math.max(last, timestamp);
+            count++;
+        }
+
+        double seconds() {
+            return count == 0 ? 0 : (last - first) / 1000.0;
         }
     }
 
@@ -228,6 +291,10 @@ public final class UsageFeed {
         long dlqCount = 0;
         long deadline = System.nanoTime() + Duration.ofSeconds(DRAIN_TIMEOUT_SECONDS).toNanos();
         long reached = 0;
+        Span recordedSpan = new Span();
+        Span dlqSpan = new Span();
+        // {index of the record in the plan, timestamp of its canonical event}
+        List<long[]> arrivals = new ArrayList<>();
         try (KafkaConsumer<String, String> consumer = consumer()) {
             List<TopicPartition> all = new ArrayList<>(recordedStart.keySet());
             all.addAll(dlqStart.keySet());
@@ -248,6 +315,9 @@ public final class UsageFeed {
                         if (source.find()) {
                             recorded++;
                             sourceIds.add(source.group(1));
+                            recordedSpan.add(record.timestamp());
+                            String sourceId = source.group(1);
+                            arrivals.add(new long[] {Long.parseLong(sourceId.substring(sourceId.lastIndexOf('-') + 1)), record.timestamp()});
                             Matcher id = EVENT_ID.matcher(value);
                             if (id.find()) {
                                 eventIds.add(id.group(1));
@@ -255,6 +325,7 @@ public final class UsageFeed {
                         }
                     } else if (value.contains("lg-" + RUN_ID + "-")) {
                         dlqCount++;
+                        dlqSpan.add(record.timestamp());
                         Matcher code = ERROR_CODE.matcher(value);
                         dlq.merge(code.find() ? code.group(1) : "?", 1L, Long::sum);
                     }
@@ -269,7 +340,8 @@ public final class UsageFeed {
                 }
             }
         }
-        return new Outcome(recorded, eventIds.size(), sourceIds.size(), dlq, reached == 0 ? System.nanoTime() : reached);
+        return new Outcome(recorded, eventIds.size(), sourceIds.size(), dlq, reached == 0 ? System.nanoTime() : reached,
+                recordedSpan, dlqSpan, arrivals);
     }
 
     private static KafkaConsumer<String, String> consumer() {
@@ -280,6 +352,38 @@ public final class UsageFeed {
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "5000");
         return new KafkaConsumer<>(props);
+    }
+
+    /**
+     * Output throughput from the record timestamps, and when the sending was paced, the time from the moment a record was
+     * due to its canonical event, per phase.
+     */
+    private static void reportTimings(Outcome out, long startMillis) {
+        Span all = new Span();
+        all.first = Math.min(out.recordedSpan.first, out.dlqSpan.first);
+        all.last = Math.max(out.recordedSpan.last, out.dlqSpan.last);
+        all.count = out.recordedSpan.count + out.dlqSpan.count;
+        if (all.seconds() == 0) {
+            return;
+        }
+        System.out.printf("output:             %d records written in %.1f s (%.0f/s), of which %d dead letters (%.0f/s)%n",
+                all.count, all.seconds(), all.count / all.seconds(), out.dlqSpan.count, out.dlqSpan.count / all.seconds());
+        if (!AFTER_SEND.isEmpty() || (PHASES.isEmpty() && RATE <= 0)) {
+            return;
+        }
+        List<int[]> phases = PHASES.isEmpty() ? List.of(new int[] {RATE, (int) Math.ceil((double) RECORDS / RATE)}) : PHASES;
+        long before = 0;
+        for (int[] phase : phases) {
+            long from = before;
+            long to = before + (long) phase[0] * phase[1];
+            long[] latencies = out.arrivals.stream().filter(a -> a[0] >= from && a[0] < to)
+                    .mapToLong(a -> a[1] - startMillis - dueNanos(a[0]) / 1_000_000L).sorted().toArray();
+            if (latencies.length > 0) {
+                System.out.printf("latency at %6d/s for %3d s: p50 %d ms, p99 %d ms, max %d ms%n", phase[0], phase[1],
+                        latencies[latencies.length / 2], latencies[(int) (latencies.length * 0.99)], latencies[latencies.length - 1]);
+            }
+            before = to;
+        }
     }
 
     private static void report(Plan plan, Outcome out, long sendNanos, long drainNanos) {
