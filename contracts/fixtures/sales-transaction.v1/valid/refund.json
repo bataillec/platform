@@ -1,0 +1,1 @@
+{"event_id":"8a4e1c7b-9d02-5f63-a1c8-3b5e7f204d96","event_type":"SALES_TRANSACTION","occurred_at":"2026-12-07T11:00:00Z","producer":"data-stream-normalizer","schema_version":1,"customer_id":"0b1f6c1e-3c1d-4f8e-9d7a-5a2c8e4b7f10","transaction_type":"REFUND","amount_minor":4999,"currency":"USD","source":"KAFKA","source_record_id":"tx-1"}
