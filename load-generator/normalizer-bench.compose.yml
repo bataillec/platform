@@ -1,0 +1,6 @@
+# Overlay of ../docker-compose.yml for bench-usage.sh: a fixed heap, so that "bounded" means something, and the GC log
+# that tells how much of it is used.
+services:
+  normalizer:
+    environment:
+      JAVA_OPTS: "-Xmx512m -Xlog:gc:stdout:uptime"

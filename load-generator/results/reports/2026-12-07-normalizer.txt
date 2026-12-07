@@ -1,0 +1,81 @@
+19:26:05 cold-drain-1 load=2.27 1.49 1.22
+sent:               1000000 records in 3.1 s (318978/s)
+last output seen 80.2 s after the last send; end to end 11999 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 72.6 s (13092/s), of which 19800 dead letters (273/s)
+gc: 627 pauses (0 full), heap used up to 234 MB, up to 160 MB after a collection, committed up to 502 MB, longest pause 21 ms, total 3.8 s
+process: peak resident memory 531 MB (since its last start)
+service warnings and errors: 0
+19:28:57 cold-drain-2 load=4.21 3.05 1.90
+sent:               1000000 records in 2.9 s (342082/s)
+last output seen 77.2 s after the last send; end to end 12484 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 70.6 s (13469/s), of which 19800 dead letters (281/s)
+gc: 688 pauses (0 full), heap used up to 217 MB, up to 158 MB after a collection, committed up to 502 MB, longest pause 25 ms, total 3.8 s
+process: peak resident memory 480 MB (since its last start)
+service warnings and errors: 0
+19:31:44 cold-drain-3 load=3.29 3.69 2.38
+sent:               1000000 records in 2.9 s (348961/s)
+last output seen 73.1 s after the last send; end to end 13170 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 66.6 s (14276/s), of which 19800 dead letters (297/s)
+gc: 590 pauses (0 full), heap used up to 247 MB, up to 163 MB after a collection, committed up to 502 MB, longest pause 19 ms, total 3.3 s
+process: peak resident memory 500 MB (since its last start)
+service warnings and errors: 0
+19:34:27 prime load=3.78 4.19 2.81
+sent:               50000 records in 10.0 s (4987/s)
+last output seen 3.5 s after the last send; end to end 3708 records/s
+OK: the outcome is the expected one
+output:             47573 records written in 12.7 s (3739/s), of which 1014 dead letters (80/s)
+latency at   5000/s for  10 s: p50 4975 ms, p99 7510 ms, max 8454 ms
+gc: 59 pauses (0 full), heap used up to 149 MB, up to 108 MB after a collection, committed up to 174 MB, longest pause 33 ms, total 0.5 s
+process: peak resident memory 399 MB (since its last start)
+service warnings and errors: 0
+19:35:14 waiting for the dedup filter to be warm
+19:45:34 warm-drain-1 load=0.92 1.74 2.26
+sent:               1000000 records in 2.1 s (467078/s)
+last output seen 51.7 s after the last send; end to end 18569 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 51.7 s (18380/s), of which 19800 dead letters (383/s)
+gc: 581 pauses (0 full), heap used up to 231 MB, up to 161 MB after a collection, committed up to 242 MB, longest pause 12 ms, total 2.5 s
+process: peak resident memory 495 MB (since its last start)
+service warnings and errors: 0
+19:47:00 warm-drain-2 load=2.18 2.07 2.34
+sent:               1000000 records in 2.0 s (491640/s)
+last output seen 48.0 s after the last send; end to end 19990 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 48.0 s (19802/s), of which 19800 dead letters (413/s)
+gc: 418 pauses (0 full), heap used up to 269 MB, up to 161 MB after a collection, committed up to 283 MB, longest pause 19 ms, total 2.0 s
+process: peak resident memory 538 MB (since its last start)
+service warnings and errors: 0
+19:48:23 warm-drain-3 load=3.63 2.68 2.54
+sent:               1000000 records in 2.7 s (372975/s)
+last output seen 46.3 s after the last send; end to end 20399 records/s
+OK: the outcome is the expected one
+output:             950302 records written in 46.3 s (20505/s), of which 19800 dead letters (427/s)
+gc: 258 pauses (0 full), heap used up to 287 MB, up to 155 MB after a collection, committed up to 302 MB, longest pause 20 ms, total 1.5 s
+process: peak resident memory 565 MB (since its last start)
+service warnings and errors: 0
+19:49:46 burst-2k-10k load=3.99 3.18 2.74
+sent:               840000 records in 180.0 s (4667/s)
+last output seen 2.3 s after the last send; end to end 4608 records/s
+OK: the outcome is the expected one
+output:             798259 records written in 179.9 s (4436/s), of which 16558 dead letters (92/s)
+latency at   2000/s for  60 s: p50 57 ms, p99 107 ms, max 223 ms
+latency at  10000/s for  60 s: p50 37 ms, p99 64 ms, max 114 ms
+latency at   2000/s for  60 s: p50 57 ms, p99 107 ms, max 121 ms
+gc: 219 pauses (0 full), heap used up to 269 MB, up to 90 MB after a collection, committed up to 302 MB, longest pause 10 ms, total 0.6 s
+process: peak resident memory 573 MB (since its last start)
+service warnings and errors: 0
+19:53:21 burst-4k-20k load=1.59 2.85 2.73
+sent:               1680000 records in 180.0 s (9333/s)
+last output seen 4.2 s after the last send; end to end 9118 records/s
+OK: the outcome is the expected one
+output:             1596255 records written in 180.0 s (8868/s), of which 33384 dead letters (185/s)
+latency at   4000/s for  60 s: p50 60 ms, p99 110 ms, max 141 ms
+latency at  20000/s for  60 s: p50 854 ms, p99 3343 ms, max 4002 ms
+latency at   4000/s for  60 s: p50 61 ms, p99 1298 ms, max 2288 ms
+gc: 555 pauses (0 full), heap used up to 272 MB, up to 112 MB after a collection, committed up to 302 MB, longest pause 14 ms, total 2.0 s
+process: peak resident memory 575 MB (since its last start)
+service warnings and errors: 0
+19:57:00 done

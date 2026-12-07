@@ -106,8 +106,27 @@ from the number of unique valid records, or when the dead letters per `error_cod
 | `customers` | `1000` | distinct customer UUIDs |
 | `duplicatePercent` | `5` | share of records that repeat an earlier one |
 | `malformedPercent` | `2` | share of malformed records |
+| `phases` | none | `rate:seconds,...`, a run at changing rates (a burst). Replaces `rate` and `records` |
+| `afterSend` | none | shell command run once everything is sent, e.g. to start the service on a filled topic |
 | `drainTimeoutSeconds` | `120` | how long to wait for the outputs after the last send |
 | `seed` | `42` | the random seed of the mix |
 
-It prints the send rate, the time from the last send to the last expected output, and an end to end rate. The services
-share the machine with the generator and the broker: read the number as a floor, not as the target of section 7.
+It prints the send rate, the time from the last send to the last expected output, an end to end rate, the output rate
+(from the record timestamps) and, for a paced run, the latency of each phase. The services share the machine with the
+generator and the broker: say so with any number.
+
+### Benchmark
+
+`bench-usage.sh` runs the feed against a stack of its own (compose project `dsnbench`, so the volumes of the normal
+stack are kept; stop the normal stack first, the ports are the same) and adds the heap from the GC log, the peak memory
+of the process and the warnings of the service.
+
+```
+NORMALIZER_TAG=main ./bench-usage.sh up          # fresh stack
+NORMALIZER_TAG=main ./bench-usage.sh drain       # 1,000,000 records waiting, then the service starts (cold)
+NORMALIZER_TAG=main ./bench-usage.sh warm-drain  # the same with the service paused: wait 10 minutes of traffic first
+NORMALIZER_TAG=main ./bench-usage.sh feed -Dphases=4000:60,20000:60,4000:60
+NORMALIZER_TAG=main ./bench-usage.sh down
+```
+
+Results: [results-normalizer.md](results-normalizer.md).

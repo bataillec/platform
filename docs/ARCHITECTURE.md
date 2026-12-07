@@ -5,7 +5,7 @@
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
 Status: **in progress** (updated 2026-12-07). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M5 done (M3, the feed, lives in `load-generator`) and is linked too;
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M6 done (M3, the feed, lives in `load-generator`) and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -507,11 +507,11 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1 to M5
+## 14. As built: `data-stream-normalizer` M1 to M6
 
 Linked as a submodule at `data-stream-normalizer/`, pinned to commit `4689efd` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Milestones M1, M2, M4 and M5 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
+Milestones M1, M2, M4, M5 and M6 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
@@ -537,10 +537,11 @@ schemas, kept in the service repo; refresh them when the schemas here change.
 duplicate dropped, each malformed kind on the DLQ under its `error_code`. It passed at 2,000/s (20,000 records) and at
 20,000/s (500,000 records: 465,391 valid, 23,000 duplicates dropped, 9,837 dead letters, all exact).
 
-**First throughput number (2026-11-30, not a benchmark).** Sending at 20,000/s, the normalizer emptied the topic 15 s after
-the last send: about 12,500 records/s end to end. Everything ran on one machine (generator, one broker, Postgres and the
-service in containers, the service at about 60% of one CPU), so it is a floor. The 20,000 records/s target of section 7 is
-still to be proven with the JMH and replay work of M6.
+**Benchmark (M6, 2026-12-07)**, details in [`load-generator/results-normalizer.md`](../load-generator/results-normalizer.md).
+One laptop for generator, broker, Postgres and service. Against the targets of section 7: 20,000 records/s is **missed
+just after a start** (about 14,000/s) and **only at the line once warm** (median 20,800/s of input over three runs); the
+heap stays bounded under a 5× burst (272 MB used at most, 512 MB allowed); the DLQ rate can only be read from the topic,
+because the service exposes no metrics. No JMH benchmark and no profiling were done.
 
 **Compose.** `kafka-init` now creates the four topics of section 3.1, and `docker compose --profile streaming up -d`
 starts the service from its GHCR image, with the CSV source on (drop folder `./data/normalizer-csv` on the host, overridable with
