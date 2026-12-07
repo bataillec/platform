@@ -4,8 +4,8 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **in progress** (updated 2026-12-06). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M4 done (M3, the feed, lives in `load-generator`) and is linked too;
+Status: **in progress** (updated 2026-12-07). Build step 1 (`customer-api-vertx` v1) is done and
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M5 done (M3, the feed, lives in `load-generator`) and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (present, M4, pinned at 59c5d6d)
+├── data-stream-normalizer/ -> submodule (present, M5, pinned at 4689efd)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -507,29 +507,30 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1 to M4
+## 14. As built: `data-stream-normalizer` M1 to M5
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `59c5d6d` (public repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `4689efd` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Milestones M1, M2 and M4 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
+Milestones M1, M2, M4 and M5 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
 | Sources merged (Kafka, files, HTTP) | Done (M4), all three feed the same parse, dedup and write path. Kafka raw JSON (`usage.raw.v1`); CSV files dropped in a folder (`source` = `CSV`, polled every 5 s, no multi-line fields); `POST /ingest` on port 8081 (`source` = `HTTP`). Log files (`source` = `LOG`) are not built |
 | HTTP ingest answers `503 + Retry-After` when the queue is full | Done. `202 {"accepted":n}` means **queued, not durable**: the records reach Kafka afterwards, and are lost if the process crashes before that. A client that loses the response posts again (ids are stable, dedup drops the repeats). `503` is all or nothing, at 10,000 records accepted and not yet acknowledged by Kafka. A Kafka outage fills the queue, so clients see `503`. `400` for a body that is not JSON, `413` above 1 MiB. No health endpoint |
 | CSV files | A file is moved to `processed/` when all its rows were acknowledged, to `failed/` when it has no usable header, and stays (read again) if Kafka fails. Without an `id` column the record id is `<file>:<line>`, so the same file dropped again produces the same `event_id`s and dedup drops them. Bad rows go to the DLQ (`INVALID_CSV` is the new code) and are **written to the DLQ again** when the file is dropped again, since only valid events are deduplicated |
+| Sales on `sales.transaction.v1` (M5) | Sales share `usage.raw.v1` with usage: `record_type` `sale` or `refund` routes to the sales topic, `usage` or none is usage, anything else goes to the DLQ. **Kafka only**: sales over CSV or HTTP are dead-lettered (`SALES_NOT_ACCEPTED`). `amount_minor` is a positive integer for both types, `currency` is on an allow-list (`EUR`, `USD`, `GBP`), and a transaction id is required (no content hash). Sales `event_id`s have their own UUIDv5 namespace and include the transaction type |
 | DLQ keys | Kafka: the source key. CSV: the file name (`source_topic` = `csv:<file>`, `source_offset` = line number). HTTP: `X-Source-Id`, default `http`, with a sequence number that restarts at 0 with the process |
 | Dedup with Bloom filter buckets and Postgres `seen_events` | Done (M2). A Bloom filter per source partition (two buckets, rotated every 10 minutes) answers "never seen"; only a "maybe" is checked in the `seen_events` table of the `normalizer` database (rows purged after 3 days). A filter younger than one bucket answers "maybe" to everything, so after a restart every id goes to Postgres. Ids are recorded after the Kafka write is acknowledged and before the offsets are committed. When Postgres is down the service continues on the in-memory tier, so duplicates can get through: they carry the same `event_id` (UUIDv5 of `KAFKA:<source_record_id>`) and the consumers still have to deduplicate. The window is per partition: the same record under two different keys can land in two partitions and is then missed once the filters are warm |
 | `source_record_id` may be null | Required, and a string. When the raw record has none, the service uses a SHA-256 hash (first 16 bytes, hex) of customer, feature, amount and time. Two legitimately identical records then collapse into one. The schema `usage-recorded.v1` was changed in place (no `null`, required), as nothing consumes the topic yet |
 | `customer_id` could be resolved from other keys | Not resolved: it must already be a UUID, otherwise the record goes to the DLQ (`INVALID_CUSTOMER_ID`) |
 | `feature_key` free text up to 100 characters | Allow-list in the service configuration (`API_CALLS_MONTHLY`, `STORAGE_GB`), written in upper case with `_`. An unknown key goes to the DLQ (`UNKNOWN_FEATURE`) |
 | Offsets committed in batches after the write | As planned: records are written in batches (500 records or 100 ms), then their offsets are committed. At-least-once, and the `event_id` is stable on a replay |
-| DLQ record | JSON with `error_code`, `reason`, `source_topic`, `source_partition`, `source_offset`, `failed_at`, the original `payload`, and `source_key` and `traceparent` when present. Eight error codes, listed in the service README. `normalizer.dlq.v1` has no JSON Schema yet |
+| DLQ record | JSON with `error_code`, `reason`, `source_topic`, `source_partition`, `source_offset`, `failed_at`, the original `payload`, and `source_key` and `traceparent` when present. Twelve error codes, listed in the service README. `normalizer.dlq.v1` has no JSON Schema yet |
 
 Proven by an integration test with a real Kafka (Testcontainers): valid records arrive on `usage.recorded.v1` and
 validate against the JSON Schema (with format checks), invalid ones arrive on the DLQ with their original payload, the
-committed offsets cover every record, and a record sent twice produces one output, and re-reading the whole raw topic with an empty filter (a restart) produces no new output. The tests use copies of the
-two schemas, kept in the service repo; refresh them when the schemas here change.
+committed offsets cover every record, and a record sent twice produces one output, and re-reading the whole raw topic with an empty filter (a restart) produces no new output. Another test sends usage and sales together and validates the sales events against `sales-transaction.v1`. The tests use copies of the
+schemas, kept in the service repo; refresh them when the schemas here change.
 
 **Fed by the load generator (M3).** `load-generator/run-usage.sh` produces a seeded mix (valid records in three spellings,
 5% duplicates, 2% malformed of six kinds) and checks the outputs by count: valid records once on `usage.recorded.v1`, every
