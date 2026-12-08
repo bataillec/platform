@@ -4,8 +4,8 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **in progress** (updated 2026-12-07). Build step 1 (`customer-api-vertx` v1) is done and
-linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M6 done (M3, the feed, lives in `load-generator`) and is linked too;
+Status: **in progress** (updated 2026-12-08). Build step 1 (`customer-api-vertx` v1) is done and
+linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M7 done (M3, the feed, lives in `load-generator`) and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
 ---
@@ -369,7 +369,7 @@ platform/                      (git submodules below)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
 ├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
-├── data-stream-normalizer/ -> submodule (present, M5, pinned at 4689efd)
+├── data-stream-normalizer/ -> submodule (present, M7, pinned at 032a748)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
 ```
@@ -507,11 +507,11 @@ What follows from it:
 
 ---
 
-## 14. As built: `data-stream-normalizer` M1 to M6
+## 14. As built: `data-stream-normalizer` M1 to M7
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `4689efd` (public repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `032a748` (private repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
-Milestones M1, M2, M4, M5 and M6 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
+Milestones M1, M2, M4, M5, M6 and M7 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 
 | Plan | As built |
 |---|---|
@@ -526,6 +526,7 @@ Milestones M1, M2, M4, M5 and M6 of its plan exist, and M3 (the feed) lives here
 | `feature_key` free text up to 100 characters | Allow-list in the service configuration (`API_CALLS_MONTHLY`, `STORAGE_GB`), written in upper case with `_`. An unknown key goes to the DLQ (`UNKNOWN_FEATURE`) |
 | Offsets committed in batches after the write | As planned: records are written in batches (500 records or 100 ms), then their offsets are committed. At-least-once, and the `event_id` is stable on a replay |
 | DLQ record | JSON with `error_code`, `reason`, `source_topic`, `source_partition`, `source_offset`, `failed_at`, the original `payload`, and `source_key` and `traceparent` when present. Twelve error codes, listed in the service README. `normalizer.dlq.v1` has no JSON Schema yet |
+| A `replay` CLI re-injects fixed records | Done (M7), as `replay export` and `replay send` of the service binary. `send` refuses a record the normalizer would reject again, and puts the others on `usage.raw.v1`. A replayed record therefore has `source` = `KAFKA`, also when it first came over CSV or HTTP, and a sale refused with `SALES_NOT_ACCEPTED` is then accepted. Nothing is removed from the DLQ |
 
 Proven by an integration test with a real Kafka (Testcontainers): valid records arrive on `usage.recorded.v1` and
 validate against the JSON Schema (with format checks), invalid ones arrive on the DLQ with their original payload, the
@@ -549,3 +550,13 @@ starts the service from its GHCR image, with the CSV source on (drop folder `./d
 system user, so a `normalizer-init` job (root, same image) makes the folder world-writable before the service starts;
 files created by the service in `processed/` and `failed/` belong to that user on the host. Drop CSV files by writing them elsewhere
 and renaming them into the folder. The `postgres-init` job creates the `normalizer` role and database in the shared Postgres (idempotent, also on an existing volume); the service creates its own table with Flyway. `load-generator/run-usage.sh` feeds `usage.raw.v1`.
+
+**Replaying dead letters** in this stack, with the file in `./replay` on the host (create the folder first):
+
+```
+docker compose --profile streaming run --rm --no-deps --user 0 -v "$PWD/replay:/replay" normalizer replay export /replay/dead.jsonl
+# edit replay/dead.jsonl, then the same command with: replay send /replay/dead.jsonl
+```
+
+`--user 0` is for rootless Podman, where it is your own user on the host (tried on 2026-12-08). With a rootful Docker
+Engine use `--user "$(id -u)"` instead (not tried).
