@@ -4,7 +4,7 @@
 > service in the same fictional SaaS company, so a recruiter can follow one
 > event from an HTTP call, through Kafka, into a Spark gold table.
 
-Status: **in progress** (updated 2026-12-08). Build step 1 (`customer-api-vertx` v1) is done and
+Status: **in progress** (updated 2026-12-09). Build step 1 (`customer-api-vertx` v1) is done and
 linked as a submodule; build step 3 (`data-stream-normalizer`) has its milestones M0 to M7 done (M3, the feed, lives in `load-generator`) and is linked too;
 the other steps are not started. Sections 12 and 14 list where the built services differ from this plan.
 
@@ -368,7 +368,7 @@ platform/                      (git submodules below)
 ├── contracts/                 openapi/, events/ (JSON Schema)
 ├── docker-compose.yml
 ├── load-generator/            Gatling (Maven), see its README
-├── customer-api-vertx/     -> submodule (present, pinned at 69fb2c4)
+├── customer-api-vertx/     -> submodule (present, pinned at 262f7fc)
 ├── data-stream-normalizer/ -> submodule (present, M7, pinned at 032a748)
 ├── sales-analytics-spark/  -> submodule (not created yet)
 └── billing-service-zio/    -> submodule (not created yet)
@@ -400,7 +400,7 @@ project **consumes** that artifact; no project owns or copies contract files.
 
 ## 12. As built: `customer-api-vertx` v1
 
-Linked as a submodule at `customer-api-vertx/`, pinned to commit `69fb2c4` (public repo,
+Linked as a submodule at `customer-api-vertx/`, pinned to commit `262f7fc` (public repo,
 <https://github.com/bataillec/customer-api-vertx>). Its own docs have the detail: `README.md` for setup, tests and
 CI, `docs/ARCHITECTURE.md` for C4 diagrams, sequence diagrams and the schema. Update the pin with
 `git submodule update --remote customer-api-vertx` and commit it.
@@ -481,7 +481,7 @@ when" column is met.
 
 ---
 
-## 13. Measured: the consume endpoint (2026-11-24)
+## 13. Measured: the consume endpoint (2026-11-24, hot customer repeated 2026-12-09)
 
 First benchmark, by `load-generator/` (Gatling, Maven, public API only). Full tables, conditions and caveats:
 [`load-generator/results.md`](../load-generator/results.md). One run per cell, on a laptop (i7-8550U, 4 cores) that also
@@ -492,15 +492,18 @@ ran the generator and the whole stack, so these are **lower bounds for the servi
 | Target of section 7: 5,000 rps, p99 < 20 ms | **Not reached.** p99 < 20 ms up to 750 rps (many customers). Degraded at 875 to 1,000 rps. Collapse from 2,000 rps (about 70% of the requests fail) |
 | Event-loop-blocked warnings | 0 in every run |
 | One hot customer (build step 4's "before") | about 300 rps. 30% of the requests fail at 500 rps |
-| Does the outbox keep up? | With many customers, yes (backlog under 250 events). With one hot customer, no: the backlog grows from 200 rps on (1,391 events, then 6,188 at 300 rps), and events are seconds late |
+| Does the outbox keep up? | With many customers, yes (backlog under 250 events). With one hot customer, **it did not on 2026-11-24**: the backlog grew from 200 rps on (1,391 events, then 6,188 at 300 rps), and events were seconds late. **Since `customer-api-vertx` #41 it does**: under 100 events at 200, 300 and 500 rps (re-run 2026-12-09, two runs each, with a control build of the same day) |
+| Did #41 change the hot customer's consume latency? | Not for the better, and possibly for the worse at 500 rps (48 to 51% served, control 63 to 72%). Two runs per cell: an indication. The November latency numbers were not reproduced by either build on 2026-12-09. See [`results.md`](../load-generator/results.md#re-run-after-the-relay-change-2026-12-09) |
 | Cost of the outbox (`23ba812` against `69fb2c4`) | Not visible with many customers. Possibly a lower ceiling for the hot customer, from one run each: to be repeated |
 | Bottleneck | **Not identified.** No reliable CPU data, no profile. Candidates: the row lock and commit in Postgres, the single `HttpServerVerticle`, the pool of 16 connections per node, the machine |
 
 What follows from it:
 
-1. The relay sends the events of one customer one after the other, each acknowledged before the next. That is what
-   keeps their order, and it limits a hot customer's audit trail to under 200 events per second. A relay that sends
-   a batch of one customer in a single produce call, still in order, would lift that. Worth an issue in the service.
+1. ~~The relay sends the events of one customer one after the other.~~ It did on 2026-11-24, which limited a hot
+   customer's audit trail to under 200 events per second. `customer-api-vertx` #41 (2026-12-09) removed the wait: a
+   batch is sent without waiting between records, the idempotent producer (5 requests in flight) keeps the order, and
+   on a failure a customer's rows are sent again from the failed one, so a later row can be published twice (consumers
+   deduplicate on `event_id` anyway). Measured effect: see the table above and `results.md`.
 2. The asynchronous usage applier of step 4 is justified by a number now: one customer cannot go much beyond 300 rps
    synchronously on this machine.
 3. Before optimising anything, profile (a Gatling run with the Postgres statistics and a JFR recording of the services).
@@ -509,7 +512,7 @@ What follows from it:
 
 ## 14. As built: `data-stream-normalizer` M1 to M7
 
-Linked as a submodule at `data-stream-normalizer/`, pinned to commit `032a748` (private repo,
+Linked as a submodule at `data-stream-normalizer/`, pinned to commit `032a748` (public repo,
 <https://github.com/bataillec/data-stream-normalizer>). Its README has setup, the raw record variants and the DLQ format.
 Milestones M1, M2, M4, M5, M6 and M7 of its plan exist, and M3 (the feed) lives here, in `load-generator`. Where it differs from section 4.3:
 

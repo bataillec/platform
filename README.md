@@ -24,7 +24,7 @@ Where the built services differ from the plan: sections [12](docs/ARCHITECTURE.m
 | | Result |
 |---|---|
 | Many customers | p99 < 20 ms up to about 750 rps. Degraded at 875 to 1,000 rps. Collapse from 2,000 rps |
-| One hot customer | about 300 rps |
+| One hot customer | about 300 rps. The audit trail keeps up since the relay change (re-run 2026-12-09), the consume latency did not improve |
 | Target (5,000 rps, p99 < 20 ms) | **not reached** |
 
 ## Getting the code
