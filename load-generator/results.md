@@ -1,4 +1,4 @@
-# Results: consume benchmark, 2026-11-24
+# Results: consume benchmark, 2026-11-24 (hot scenario repeated on 2026-12-09, see the section near the end)
 
 `POST /customers/{id}/entitlements/consume` of `customer-api-vertx`, driven by this project (`./run.sh`).
 
@@ -81,6 +81,42 @@ hot customer's events late.
   slowly (p50 2.8 s, and the load generator's own queue is part of that), the new one failed 30% of the requests.
   This fits the extra `INSERT` held under the customer's row lock, but it is **one run each and the mechanism was not
   measured**. Repeat it before relying on it.
+
+## Re-run after the relay change, 2026-12-09
+
+`customer-api-vertx` #41 lets the outbox relay send a customer's events without waiting for each acknowledgement
+(the idempotent producer keeps the order). The **hot** scenario was run again on the same laptop, with the same load
+(ramp 15 s, 45 s at the rate, 1 ENTERPRISE customer), on `262f7fc` (with #41) and, as a control, on `0a5ce0d`, the
+commit just before it. The control matters: the numbers of 2026-11-24 do not reproduce on today's machine and
+dependencies (JDK 25 image, bumped libraries), so the build with #41 must be compared with the control of the same day,
+not with November. Two runs per cell, on a warm stack (the first run on a fresh stack, at 200 rps, was slower in both
+series and is left out). The stack was not recreated between the two builds, and its volumes were kept.
+
+| Rate | Build | Served | p50 | p95 | p99 | Outbox: max backlog, oldest event, drain after the load |
+|---:|---|---:|---:|---:|---:|---|
+| 200 | `0a5ce0d` (control, 1 run, cold) | 100% | 6 | 59 | 331 | 2,811 events, 14 s, 14.7 s |
+| 200 | `262f7fc` (with #41) | 100% | 4 | 6 | **8** | 43 events, 0 s, 0 s |
+| 300 | `0a5ce0d` (control) | 100%, 100% | 4, 4 | 32, 123 | 141, 173 | 6,395 and 6,373 events, 21 s, 36.0 and 36.5 s |
+| 300 | `262f7fc` (with #41) | 100%, 100% | 4, 4 | 80, 129 | 235, 200 | 64 and 65 events, 0 s, 0 s |
+| 500 | `0a5ce0d` (control) | 63%, 72% | 8,533, 6,776 | 10,000, 10,000 | 10,001 | 10,000 (the service stops counting), 32 s, 84.4 and 81.7 s |
+| 500 | `262f7fc` (with #41) | 51%, 48% | 9,428, 9,946 | 10,001 | 10,001 | 80 and 90 events, 0 s, 7.7 and 9.7 s |
+
+The first run at 200 rps with #41 (p99 306 ms) is the cold-stack run of that series. The event-loop-blocked warnings
+were **0 in every run**. Setup of the runs: 8 CPU threads (i7-8550U), 31 GB, Linux 7.0.0-44, Java 25.0.5, compose through
+podman, platform `e238106`.
+
+- **The audit trail keeps up now.** With one hot customer the backlog stays under 100 events at every rate, where it
+  reached 6,400 events (21 s late) at 300 rps and the service's limit of 10,000 at 500 rps. After the load it drains in
+  under 10 s instead of 36 to 84 s. This is the change that was expected.
+- **The consume latency of the hot customer did not improve, and the 500 rps case may be worse.** At 300 rps the p99
+  is 200 to 235 ms against 141 to 173 ms for the control, and p95 overlaps. At 500 rps 48 to 51% of the requests were
+  served against 63 to 72%. The runs are few and the control itself varies by 9 points, so this is an indication, not a
+  measurement. A plausible reading is that a relay that keeps up works at full speed and competes with the consumes for
+  Postgres and for the CPUs of the same laptop, but **that mechanism was not measured**.
+- **The p99 < 20 ms target at the hot customer holds at 200 rps (8 ms) and not at 300 rps**, in both builds. The
+  single-row ceiling that motivates the asynchronous usage applier (build step 4) is unchanged: between 300 and 500 rps.
+- The November numbers above (p99 19 ms at 300 rps) are **not reproduced today by either build** (141 to 173 ms for the
+  control). What changed on the machine or in the dependencies between the two dates was not investigated.
 
 ## Not done
 
